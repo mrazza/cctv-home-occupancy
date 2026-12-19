@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import cv2
 import time
@@ -15,6 +16,23 @@ from src.video_reader import ThreadedVideoReader
 from src.preprocessing import compute_luminance, compute_roi_luminance, compute_blur_metric, enhance_low_light
 
 logger = logging.getLogger(__name__)
+
+def _extract_snapshot_timestamp(
+    snapshot_path: Optional[str],
+    event_type: str,
+    tracker_id: int,
+) -> Optional[str]:
+    """Extracts the trailing timestamp portion from a snapshot path without splitting inside event_type."""
+    if not snapshot_path:
+        return None
+    base = os.path.splitext(os.path.basename(snapshot_path))[0]
+    expected_prefix = f"{event_type.lower()}_id{tracker_id}_"
+    if base.startswith(expected_prefix):
+        ts = base[len(expected_prefix):]
+        return ts or None
+    match = re.search(r"(\d{8}_\d{6}(?:_\d{6})?)$", base)
+    return match.group(1) if match else None
+
 
 class FrameRegistry:
     _lock = threading.Lock()
@@ -84,6 +102,7 @@ class PipelineOrchestrator:
         
         # State
         self.state = "IDLE"  # "IDLE" or "ACTIVE"
+        self.state_changed_at: str = datetime.now().isoformat()
         self.cooldown_counter = 0
         self.running = False
         
@@ -104,6 +123,12 @@ class PipelineOrchestrator:
         
         OrchestratorRegistry.set_instance(self)
         logger.info(f"PipelineOrchestrator initialized. Cooldown frames: {cooldown_frames}, FPS limit: {fps_limit}")
+
+    def _set_state(self, new_state: str):
+        """Updates pipeline state and records state_changed_at only on actual transitions."""
+        if new_state != self.state:
+            self.state = new_state
+            self.state_changed_at = datetime.now().isoformat()
 
     def trigger_event_window(self, duration: int):
         """Triggers or extends the active window for on-demand stream processing."""
@@ -208,7 +233,7 @@ class PipelineOrchestrator:
             if self.state == "IDLE":
                 if motion_detected:
                     logger.info(f"Motion detected! Pipeline transitioning from IDLE to ACTIVE (Luminance: {luminance:.1f}, ROI Lux: {roi_luminance:.1f}). Triggering YOLO tracker.")
-                    self.state = "ACTIVE"
+                    self._set_state("ACTIVE")
                     self.cooldown_counter = self.cooldown_frames
                     # Replay buffered pre-roll frames before processing current frame
                     events = self._replay_preroll_frames(frame)
@@ -230,7 +255,7 @@ class PipelineOrchestrator:
                     logger.debug(f"No motion or active tracks. Cooldown counter decremented to: {self.cooldown_counter}")
                     if self.cooldown_counter <= 0:
                         logger.info("No motion or active tracks detected within cooldown window. Pipeline reverting to IDLE.")
-                        self.state = "IDLE"
+                        self._set_state("IDLE")
                         self.motion_detector.reset() # Reset background to adapt to any slow lighting changes
                         
             # Log detected events to database
@@ -257,12 +282,9 @@ class PipelineOrchestrator:
                 # Diagnostic video clip capture
                 if CONFIG.diagnostic_clip_enabled and self.reader is not None:
                     if not CONFIG.diagnostic_clip_low_light_only or is_low_light:
-                        ts_str = None
-                        if event.snapshot_path:
-                            base = os.path.splitext(os.path.basename(event.snapshot_path))[0]
-                            parts = base.split("_", 2)
-                            if len(parts) >= 3:
-                                ts_str = parts[2]
+                        ts_str = _extract_snapshot_timestamp(
+                            event.snapshot_path, event.event_type, event.tracker_id
+                        )
                         threading.Thread(
                             target=self._save_diagnostic_clip_thread,
                             args=(f"{event.event_type.lower()}_id{event.tracker_id}", ts_str),
@@ -322,6 +344,8 @@ class PipelineOrchestrator:
                 ):
                     self._last_near_miss_time = time.time()
                     nm_item = dict(near_misses[0])
+                    nm_item.setdefault("frame_width", int(frame.shape[1]))
+                    nm_item.setdefault("frame_height", int(frame.shape[0]))
                     nm_item["luminance"] = luminance
                     nm_item["roi_luminance"] = roi_luminance
                     nm_item["blur_metric"] = blur_metric
@@ -420,7 +444,7 @@ class PipelineOrchestrator:
                             logger.info("Trigger window expired and no active tracks. Stopping ThreadedVideoReader to release RTSP quota...")
                             self.reader.stop()
                             self.reader = None
-                            self.state = "IDLE"
+                            self._set_state("IDLE")
                             
                 if is_active and self.reader is not None:
                     ret, frame = self.reader.read()

@@ -845,3 +845,129 @@ def test_pipeline_preroll_replay_on_wake(db_manager, monkeypatch):
     assert len(events) == 1
     assert events[0].event_type == "ENTER"
     assert db_manager.get_current_state().current_occupancy == 1
+
+
+def test_pipeline_porch_visit_clip_timestamp_parsing(db_manager, monkeypatch, temp_dir):
+    """PORCH_VISIT snapshot filenames must strip full event prefix without duplicating tracker ID."""
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_enabled", True)
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", temp_dir)
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_low_light_only", False)
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_post_seconds", 0.0)
+
+    mock_md = MagicMock(spec=MotionDetector)
+    mock_md.detect.return_value = True
+    mock_ot = MagicMock(spec=ObjectTracker)
+    mock_ot.session_id = "pv-sess"
+    mock_ot.track_histories = {}
+    mock_ot.latest_near_misses = []
+    mock_ot.process_frame.return_value = [CrossingEvent(
+        event_type="PORCH_VISIT",
+        tracker_id=123,
+        confidence=0.65,
+        snapshot_path="snapshots/porch_visit_id123_20261219_180000_123456.jpg",
+        reason="turnaround",
+    )]
+
+    orchestrator = PipelineOrchestrator(
+        db_manager=db_manager,
+        motion_detector=mock_md,
+        object_tracker=mock_ot,
+    )
+    mock_reader = MagicMock()
+    orchestrator.reader = mock_reader
+
+    orchestrator.process_single_frame(np.zeros((20, 20, 3), dtype=np.uint8))
+    time.sleep(0.1)
+
+    mock_reader.save_diagnostic_clip.assert_called_once()
+    call_kwargs = mock_reader.save_diagnostic_clip.call_args.kwargs
+    assert call_kwargs["prefix"] == "porch_visit_id123"
+    assert call_kwargs["timestamp_str"] == "20261219_180000_123456"
+
+
+def test_pipeline_state_changed_at_tracks_real_transitions(db_manager):
+    """state_changed_at updates on IDLE <-> ACTIVE transitions and stays stable on no-op _set_state."""
+    mock_md = MagicMock(spec=MotionDetector)
+    mock_ot = MagicMock(spec=ObjectTracker)
+    mock_ot.session_id = "state-ts-sess"
+    mock_ot.track_histories = {}
+    mock_ot.latest_near_misses = []
+    mock_ot.process_frame.return_value = []
+
+    orchestrator = PipelineOrchestrator(
+        db_manager=db_manager,
+        motion_detector=mock_md,
+        object_tracker=mock_ot,
+        cooldown_frames=1,
+    )
+    t0 = orchestrator.state_changed_at
+    assert isinstance(t0, str) and len(t0) > 0
+
+    # No-op IDLE -> IDLE does not change state_changed_at
+    time.sleep(0.01)
+    orchestrator._set_state("IDLE")
+    assert orchestrator.state_changed_at == t0
+
+    # IDLE -> ACTIVE updates state_changed_at
+    time.sleep(0.01)
+    mock_md.detect.return_value = True
+    orchestrator.process_single_frame(np.zeros((20, 20, 3), dtype=np.uint8))
+    t1 = orchestrator.state_changed_at
+    assert orchestrator.state == "ACTIVE"
+    assert t1 != t0
+
+    # ACTIVE -> IDLE updates state_changed_at
+    time.sleep(0.01)
+    mock_md.detect.return_value = False
+    orchestrator.process_single_frame(np.zeros((20, 20, 3), dtype=np.uint8))
+    t2 = orchestrator.state_changed_at
+    assert orchestrator.state == "IDLE"
+    assert t2 != t1
+
+
+def test_pipeline_near_miss_metadata_includes_frame_dimensions(db_manager, monkeypatch, temp_dir):
+    """Near-miss metadata JSON records frame_width and frame_height even if missing from tracker item."""
+    import json
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "near_miss_clip_enabled", True)
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", temp_dir)
+    monkeypatch.setattr(CONFIG, "near_miss_cooldown_seconds", 0.0)
+
+    mock_md = MagicMock(spec=MotionDetector)
+    mock_md.detect.return_value = True
+    mock_ot = MagicMock(spec=ObjectTracker)
+    mock_ot.session_id = "nm-dim-sess"
+    mock_ot.track_histories = {}
+    mock_ot.process_frame.return_value = []
+    mock_ot.latest_near_misses = [{
+        "tracker_id": 88,
+        "frames_seen": 9,
+        "origin_zone": -1,
+        "last_side": -1,
+        "max_conf": 0.5,
+        "first_point": [10.0, 20.0],
+        "last_point": [30.0, 40.0],
+        "trajectory": [[10.0, 20.0], [30.0, 40.0]],
+    }]
+
+    orchestrator = PipelineOrchestrator(
+        db_manager=db_manager,
+        motion_detector=mock_md,
+        object_tracker=mock_ot,
+    )
+    mock_reader = MagicMock()
+    mock_reader.save_diagnostic_clip.return_value = os.path.join(temp_dir, "near_miss_id88.mp4")
+    orchestrator.reader = mock_reader
+
+    orchestrator.process_single_frame(np.zeros((120, 160, 3), dtype=np.uint8))
+    time.sleep(0.15)
+
+    json_files = [f for f in os.listdir(temp_dir) if f.endswith(".json")]
+    assert len(json_files) == 1
+    with open(os.path.join(temp_dir, json_files[0]), "r") as f:
+        meta = json.load(f)
+    assert meta["frame_width"] == 160
+    assert meta["frame_height"] == 120
