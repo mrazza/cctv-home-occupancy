@@ -34,3 +34,15 @@ def test_setup_logging_invalid_level():
     setup_logging(log_level="INVALID_LEVEL", log_file=None)
     root_logger = logging.getLogger()
     assert root_logger.level == logging.INFO
+
+
+def test_setup_logging_uses_rotating_handler(temp_dir):
+    from logging.handlers import RotatingFileHandler
+
+    log_file = os.path.join(temp_dir, "rotating.log")
+    setup_logging(log_level="INFO", log_file=log_file, max_bytes=12345, backup_count=3)
+    root_logger = logging.getLogger()
+    rotating_handlers = [h for h in root_logger.handlers if isinstance(h, RotatingFileHandler)]
+    assert len(rotating_handlers) == 1
+    assert rotating_handlers[0].maxBytes == 12345
+    assert rotating_handlers[0].backupCount == 3

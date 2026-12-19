@@ -10,7 +10,13 @@ from typing import Optional, List, Dict, Any
 from src.config import CONFIG
 from src.database import DatabaseManager
 from src.pipeline import FrameRegistry
-from src.visualization import calculate_arrow_endpoint, compute_dead_zone_lines, draw_zonal_tripwire, draw_tracked_person
+from src.visualization import (
+    calculate_arrow_endpoint,
+    compute_dead_zone_lines,
+    draw_zonal_tripwire,
+    draw_corridor_zones,
+    draw_tracked_person,
+)
 from src.preprocessing import enhance_low_light as apply_low_light_enhancement
 
 app = FastAPI(
@@ -33,13 +39,30 @@ if CONFIG.diagnostic_clip_enabled:
     app.mount("/clips", StaticFiles(directory=CONFIG.diagnostic_clip_dir), name="clips")
 
 
+def _safe_resolve_path(base_dir: str, filename: str) -> str:
+    """Safely resolves filename inside base_dir, rejecting path traversal attempts."""
+    if not filename or filename != os.path.basename(filename) or ".." in filename or "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    base_real = os.path.realpath(base_dir)
+    target_real = os.path.realpath(os.path.join(base_dir, filename))
+    if os.path.commonpath([base_real, target_real]) != base_real:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return target_real
+
+
 class StatusResponse(BaseModel):
     is_someone_home: bool = Field(..., description="Whether anyone is currently inside the house")
     current_occupancy: int = Field(..., description="Estimated number of occupants inside")
     last_updated: str = Field(..., description="ISO Timestamp of the last state change")
     last_processed_frame: Optional[str] = Field(default=None, description="ISO Timestamp of the last processed frame from the camera stream")
-    system_state: str = Field(..., description="Current system state: 'IDLE' (low-CPU OpenCV motion detection), 'ACTIVE' (full YOLOv8 object detection), or 'OFFLINE' if pipeline is not running")
+    system_state: str = Field(..., description="Current system state: 'IDLE' (low-CPU OpenCV motion detection), 'ACTIVE' (full YOLO object detection), or 'OFFLINE' if pipeline is not running")
     current_session_id: Optional[str] = Field(default=None, description="UUID of the current active YOLO session")
+    full_luminance: Optional[float] = Field(default=None, description="Latest full-frame average luminance (0-255)")
+    roi_luminance: Optional[float] = Field(default=None, description="Latest doorway/ROI average luminance (0-255)")
+    effective_fps: Optional[float] = Field(default=None, description="Latest smoothed pipeline processing FPS")
+    active_tracks: Optional[int] = Field(default=None, description="Number of currently active tracked objects")
+    model_name: Optional[str] = Field(default=None, description="Configured YOLO model name")
+    near_miss_count: Optional[int] = Field(default=None, description="Count of ROI tracks that expired without emitting an event in this session")
 
 
 class EventLogItem(BaseModel):
@@ -52,6 +75,7 @@ class EventLogItem(BaseModel):
     session_id: Optional[str] = None
     luminance: Optional[float] = None
     blur_metric: Optional[float] = None
+    roi_luminance: Optional[float] = None
 
 
 class ResetRequest(BaseModel):
@@ -69,6 +93,23 @@ def get_status():
         orchestrator = OrchestratorRegistry.get_instance()
         system_state = orchestrator.state if orchestrator is not None else "OFFLINE"
         current_session_id = orchestrator.object_tracker.session_id if orchestrator is not None else None
+
+        full_lum = None
+        roi_lum = None
+        eff_fps = None
+        active_tracks = None
+        near_miss_count = None
+        if orchestrator is not None:
+            cand = getattr(orchestrator, "last_luminance", None)
+            full_lum = float(cand) if isinstance(cand, (int, float)) else None
+            cand = getattr(orchestrator, "last_roi_luminance", None)
+            roi_lum = float(cand) if isinstance(cand, (int, float)) else None
+            cand = getattr(orchestrator, "effective_fps", None)
+            eff_fps = float(cand) if isinstance(cand, (int, float)) else None
+            cand = getattr(orchestrator, "near_miss_count", None)
+            near_miss_count = int(cand) if isinstance(cand, (int, float)) and not isinstance(cand, bool) else None
+            histories = getattr(getattr(orchestrator, "object_tracker", None), "track_histories", None)
+            active_tracks = len(histories) if isinstance(histories, dict) else None
         
         return StatusResponse(
             is_someone_home=state.is_someone_home,
@@ -76,7 +117,13 @@ def get_status():
             last_updated=state.last_updated or "",
             last_processed_frame=FrameRegistry.get_last_timestamp_iso(),
             system_state=system_state,
-            current_session_id=current_session_id
+            current_session_id=current_session_id,
+            full_luminance=full_lum,
+            roi_luminance=roi_lum,
+            effective_fps=eff_fps,
+            active_tracks=active_tracks,
+            model_name=CONFIG.model_name,
+            near_miss_count=near_miss_count,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
@@ -115,7 +162,7 @@ def manual_reset(payload: ResetRequest):
 @app.get("/snapshot/{filename}", tags=["Snapshots"])
 def get_snapshot(filename: str):
     """Serves a captured face/body crop snapshot directly."""
-    filepath = os.path.join(CONFIG.snapshot_dir, filename)
+    filepath = _safe_resolve_path(CONFIG.snapshot_dir, filename)
     if not os.path.exists(filepath):
         raise HTTPException(status_code=404, detail="Snapshot not found")
     return FileResponse(filepath)
@@ -131,18 +178,19 @@ def get_clip(filename: str):
     import glob
     import subprocess
 
-    # 1. Resolve file path (exact or prefix match to resolve microsecond drift)
-    filepath = os.path.join(CONFIG.diagnostic_clip_dir, filename)
+    # 1. Resolve file path securely (exact or prefix match to resolve microsecond drift)
+    filepath = _safe_resolve_path(CONFIG.diagnostic_clip_dir, filename)
     if not os.path.exists(filepath):
-        base, ext = os.path.splitext(filename)
+        safe_name = os.path.basename(filename)
+        base, ext = os.path.splitext(safe_name)
         # Match by prefix without microsecond suffix (e.g. 'leave_id105576_20261017_175906')
         prefix = base.rsplit("_", 1)[0]
-        matches = glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{prefix}*{ext}"))
+        matches = glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(prefix)}*{glob.escape(ext)}"))
         if not matches:
             parts = base.split("_")
             if len(parts) >= 3:
                 alt_prefix = f"{parts[0]}_{parts[1]}_{parts[2]}"
-                matches = glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{alt_prefix}*{ext}"))
+                matches = glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(alt_prefix)}*{glob.escape(ext)}"))
         if matches:
             filepath = matches[0]
         else:
@@ -228,44 +276,56 @@ def get_current_frame(
             denoise_prefilter=CONFIG.low_light_denoise_prefilter
         )
 
-    # 3. Optional: Draw Tripwire & Zonal State Machine Overlay
+    # 3. Optional: Draw Tripwire / Corridor Zones Overlay
     if draw_tripwire:
         h, w, _ = frame.shape
-        tx1, ty1 = int(CONFIG.tripwire_line[0][0] * w), int(CONFIG.tripwire_line[0][1] * h)
-        tx2, ty2 = int(CONFIG.tripwire_line[1][0] * w), int(CONFIG.tripwire_line[1][1] * h)
-        pt_A = (tx1, ty1)
-        pt_B = (tx2, ty2)
-        dead_zone_half_px = (CONFIG.tripwire_dead_zone_width * h) / 2.0
-        draw_zonal_tripwire(frame, pt_A, pt_B, dead_zone_half_px)
+        if CONFIG.crossing_mode == "doorway_corridor" and (CONFIG.approach_zone or CONFIG.doorway_zone):
+            draw_corridor_zones(frame, CONFIG.approach_zone, CONFIG.doorway_zone, CONFIG.detection_roi)
+        else:
+            tx1, ty1 = int(CONFIG.tripwire_line[0][0] * w), int(CONFIG.tripwire_line[0][1] * h)
+            tx2, ty2 = int(CONFIG.tripwire_line[1][0] * w), int(CONFIG.tripwire_line[1][1] * h)
+            pt_A = (tx1, ty1)
+            pt_B = (tx2, ty2)
+            dead_zone_half_px = (CONFIG.tripwire_dead_zone_width * h) / 2.0
+            draw_zonal_tripwire(frame, pt_A, pt_B, dead_zone_half_px)
 
     # 3b. Optional: Draw ROI Overlay
-    if draw_roi and CONFIG.motion_roi is not None and len(CONFIG.motion_roi) >= 2:
+    if draw_roi:
         h, w, _ = frame.shape
-        if len(CONFIG.motion_roi) == 2:
-            # Rectangle / bounding box ROI
-            rx1 = int(CONFIG.motion_roi[0][0] * w)
-            ry1 = int(CONFIG.motion_roi[0][1] * h)
-            rx2 = int(CONFIG.motion_roi[1][0] * w)
-            ry2 = int(CONFIG.motion_roi[1][1] * h)
-            x_min, x_max = sorted([rx1, rx2])
-            y_min, y_max = sorted([ry1, ry2])
-            
-            # Semi-transparent overlay inside rectangle
-            overlay = frame.copy()
-            cv2.rectangle(overlay, (x_min, y_min), (x_max, y_max), (0, 255, 255), -1)
-            cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
-            # Outline
-            cv2.rectangle(frame, (x_min, y_min), (x_max, y_max), (0, 255, 255), 2, cv2.LINE_AA)
-        else:
-            # Polygon ROI
-            pts = np.array([[int(p[0] * w), int(p[1] * h)] for p in CONFIG.motion_roi], dtype=np.int32)
-            
-            # Semi-transparent overlay inside polygon
-            overlay = frame.copy()
-            cv2.fillPoly(overlay, [pts], (0, 255, 255))
-            cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
-            # Outline
-            cv2.polylines(frame, [pts], True, (0, 255, 255), 2, cv2.LINE_AA)
+        if CONFIG.motion_roi is not None and len(CONFIG.motion_roi) >= 2:
+            if len(CONFIG.motion_roi) == 2:
+                # Rectangle / bounding box ROI
+                rx1 = int(CONFIG.motion_roi[0][0] * w)
+                ry1 = int(CONFIG.motion_roi[0][1] * h)
+                rx2 = int(CONFIG.motion_roi[1][0] * w)
+                ry2 = int(CONFIG.motion_roi[1][1] * h)
+                x_min, x_max = sorted([rx1, rx2])
+                y_min, y_max = sorted([ry1, ry2])
+                
+                # Semi-transparent overlay inside rectangle
+                overlay = frame.copy()
+                cv2.rectangle(overlay, (x_min, y_min), (x_max, y_max), (0, 255, 255), -1)
+                cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
+                # Outline
+                cv2.rectangle(frame, (x_min, y_min), (x_max, y_max), (0, 255, 255), 2, cv2.LINE_AA)
+            else:
+                # Polygon ROI
+                pts = np.array([[int(p[0] * w), int(p[1] * h)] for p in CONFIG.motion_roi], dtype=np.int32)
+                
+                # Semi-transparent overlay inside polygon
+                overlay = frame.copy()
+                cv2.fillPoly(overlay, [pts], (0, 255, 255))
+                cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
+                # Outline
+                cv2.polylines(frame, [pts], True, (0, 255, 255), 2, cv2.LINE_AA)
+        if CONFIG.detection_roi and len(CONFIG.detection_roi) == 4:
+            dx1 = int(CONFIG.detection_roi[0] * w)
+            dy1 = int(CONFIG.detection_roi[1] * h)
+            dx2 = int(CONFIG.detection_roi[2] * w)
+            dy2 = int(CONFIG.detection_roi[3] * h)
+            cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), (255, 255, 0), 2, cv2.LINE_AA)
+            cv2.putText(frame, "DETECTION ROI", (dx1 + 6, max(18, dy1 + 18)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 0), 1, cv2.LINE_AA)
 
     # 4. Optional: Resize frame
     if width or height:

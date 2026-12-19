@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-from typing import Tuple, Optional
+from typing import Tuple, Optional, List
 
 def compute_luminance(frame: np.ndarray) -> float:
     """
@@ -17,6 +17,32 @@ def compute_luminance(frame: np.ndarray) -> float:
         return 0.0
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     return float(np.mean(gray))
+
+
+def compute_roi_luminance(frame: np.ndarray, roi: Optional[List[Tuple[float, float]]] = None) -> float:
+    """
+    Computes the average grayscale luminance strictly inside a normalized ROI rectangle or polygon.
+    Falls back to full-frame luminance if roi is None or has fewer than 2 points.
+    """
+    if frame is None or frame.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    if roi is None or len(roi) < 2:
+        return float(np.mean(gray))
+
+    h, w = gray.shape[:2]
+    mask = np.zeros((h, w), dtype=np.uint8)
+    if len(roi) == 2:
+        x1, x2 = sorted([int(roi[0][0] * w), int(roi[1][0] * w)])
+        y1, y2 = sorted([int(roi[0][1] * h), int(roi[1][1] * h)])
+        cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
+    else:
+        pts = np.array([[int(p[0] * w), int(p[1] * h)] for p in roi], dtype=np.int32)
+        cv2.fillPoly(mask, [pts], 255)
+
+    if np.count_nonzero(mask) == 0:
+        return float(np.mean(gray))
+    return float(np.mean(gray[mask > 0]))
 
 def compute_blur_metric(frame: np.ndarray) -> float:
     """

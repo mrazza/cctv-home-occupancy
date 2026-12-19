@@ -687,3 +687,247 @@ def test_track_stitching_disabled(temp_dir):
         # Without stitching, Track 2 initializes as INSIDE (+1) and does NOT trigger ENTER!
         assert events_new == []
         assert tracker.track_confirmed_sides[2] == 1
+
+
+def test_detection_roi_crops_and_translates_boxes(temp_dir):
+    """Verifies detection_roi crops input frame before YOLO and translates boxes back to full-frame coords."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.7, 0.0), (0.7, 1.0)],
+            snapshot_dir=temp_dir,
+            detection_roi=[0.5, 0.2, 1.0, 1.0],
+            tracker_point="upper_torso",
+        )
+        frame = np.zeros((100, 200, 3), dtype=np.uint8)
+        # Crop starts at x=100, y=20, shape=(80, 100, 3)
+        mock_yolo.return_value.track.return_value = [
+            MockResult(boxes=MockBoxes([[10, 10, 30, 50]], [5], [0.85]))
+        ]
+        tracker.process_frame(frame)
+        called_frame = mock_yolo.return_value.track.call_args[0][0]
+        assert called_frame.shape == (80, 100, 3)
+
+        translated = tracker.latest_boxes.xyxy.cpu().numpy()
+        assert list(translated[0]) == [110, 30, 130, 70]
+        # upper_torso anchor: cx=120, y = 30 + 0.35 * 40 = 44
+        assert tracker.track_histories[5][-1] == (120.0, 44.0)
+
+
+def test_tracking_roi_and_min_height_filters(temp_dir):
+    """Small boxes and boxes outside tracking_roi are excluded from tracking state."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            snapshot_dir=temp_dir,
+            tracking_roi=[(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)],
+            min_person_height_frac=0.25,
+            tracker_point="centroid",
+        )
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+        mock_yolo.return_value.track.return_value = [
+            MockResult(boxes=MockBoxes(
+                [
+                    [10, 10, 30, 80],   # outside tracking_roi
+                    [60, 10, 75, 25],   # height 15% < 25%
+                    [60, 10, 80, 60],   # valid
+                ],
+                [1, 2, 3],
+                [0.9, 0.9, 0.9],
+            ))
+        ]
+        tracker.process_frame(frame)
+        assert list(tracker.track_histories.keys()) == [3]
+
+
+def test_corridor_porch_visit_turnaround(temp_dir):
+    """APPROACH -> DOORWAY -> APPROACH turnaround emits PORCH_VISIT instead of ENTER/LEAVE."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.7, 0.95), (0.7, 0.05)],
+            snapshot_dir=temp_dir,
+            crossing_mode="doorway_corridor",
+            approach_zone=[(0.3, 0.1), (0.68, 0.1), (0.68, 0.99), (0.3, 0.99)],
+            doorway_zone=[(0.70, 0.1), (0.99, 0.1), (0.99, 0.99), (0.70, 0.99)],
+            porch_visit_enabled=True,
+            tracker_point="centroid",
+            min_track_frames=1,
+        )
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+        # In APPROACH (x=50)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[45, 30, 55, 70]], [10], [0.8]))]
+        assert tracker.process_frame(frame) == []
+
+        # Enters DOORWAY (x=80) -> held pending_enter
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[75, 30, 85, 70]], [10], [0.75]))]
+        assert tracker.process_frame(frame) == []
+
+        # Turns around back to APPROACH (x=50) for 2 frames -> PORCH_VISIT
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[45, 30, 55, 70]], [10], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        events = tracker.process_frame(frame)
+        assert len(events) == 1
+        assert events[0].event_type == "PORCH_VISIT"
+        assert events[0].reason == "turnaround"
+
+
+def test_corridor_doorway_vanish_confirms_enter(temp_dir):
+    """APPROACH -> DOORWAY -> vanishes for doorway_vanish_frames confirms ENTER using best cached crop."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.7, 0.95), (0.7, 0.05)],
+            snapshot_dir=temp_dir,
+            crossing_mode="doorway_corridor",
+            approach_zone=[(0.3, 0.1), (0.68, 0.1), (0.68, 0.99), (0.3, 0.99)],
+            doorway_zone=[(0.70, 0.1), (0.99, 0.1), (0.99, 0.99), (0.70, 0.99)],
+            porch_visit_enabled=True,
+            doorway_vanish_frames=3,
+            tracker_point="centroid",
+        )
+        frame = np.full((100, 100, 3), 120, dtype=np.uint8)
+
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[45, 30, 55, 70]], [20], [0.91]))]
+        tracker.process_frame(frame)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[75, 30, 85, 70]], [20], [0.42]))]
+        tracker.process_frame(frame)
+
+        events = []
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        for _ in range(4):
+            events.extend(tracker.process_frame(frame))
+
+        assert len(events) == 1
+        assert events[0].event_type == "ENTER"
+        assert events[0].reason == "doorway_vanish"
+        assert events[0].confidence == pytest.approx(0.91)
+        assert events[0].snapshot_path is not None
+        assert os.path.exists(events[0].snapshot_path)
+
+
+def test_corridor_doorway_edge_vanish_and_emergence_leave(temp_dir):
+    """Verifies edge_vanish ENTER recovery and doorway emergence LEAVE recovery."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.72, 0.95), (0.72, 0.05)],
+            snapshot_dir=temp_dir,
+            dead_zone_width=0.05,
+            crossing_mode="doorway_corridor",
+            approach_zone=[(0.3, 0.1), (0.68, 0.1), (0.68, 0.99), (0.3, 0.99)],
+            doorway_zone=[(0.70, 0.1), (0.99, 0.1), (0.99, 0.99), (0.70, 0.99)],
+            doorway_vanish_frames=3,
+            tracker_point="centroid",
+            min_track_frames=1,
+        )
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+        # 1. Edge vanish ENTER: walk from x=40 -> 55 -> 67 toward doorway x=72, then vanish in dark recess
+        # Note: tripwire A=(72,95), B=(72,5) -> left-hand side (+1) is x > 72
+        for x in (40, 55, 67):
+            mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[x-5, 30, x+5, 70]], [30], [0.7]))]
+            tracker.process_frame(frame)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        ev_enter = []
+        for _ in range(4):
+            ev_enter.extend(tracker.process_frame(frame))
+        assert len(ev_enter) == 1
+        assert ev_enter[0].event_type == "ENTER"
+        assert ev_enter[0].reason == "edge_vanish"
+
+        # 2. Emergence LEAVE: track spawns in DOORWAY (x=78) and steps into APPROACH (x=55)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[73, 30, 83, 70]], [31], [0.6]))]
+        assert tracker.process_frame(frame) == []
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[50, 30, 60, 70]], [31], [0.8]))]
+        ev_leave = tracker.process_frame(frame)
+        assert len(ev_leave) == 1
+        assert ev_leave[0].event_type == "LEAVE"
+        assert ev_leave[0].reason == "doorway_emergence"
+
+
+def test_corridor_threshold_emergence_leave(temp_dir):
+    """A track spawning in THRESHOLD (0) between zones and moving into APPROACH emits LEAVE (threshold_emergence)."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.72, 0.95), (0.72, 0.05)],
+            snapshot_dir=temp_dir,
+            crossing_mode="doorway_corridor",
+            approach_zone=[(0.30, 0.10), (0.68, 0.10), (0.68, 0.99), (0.30, 0.99)],
+            doorway_zone=[(0.74, 0.10), (0.99, 0.10), (0.99, 0.99), (0.74, 0.99)],
+            doorway_emergence_enabled=True,
+            tracker_point="centroid",
+            min_track_frames=1,
+        )
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+        # Spawn in THRESHOLD gap at x=71 (between approach x<=68 and doorway x>=74)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[66, 30, 76, 70]], [41], [0.65]))]
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[41] == 0
+
+        # Move outward into APPROACH at x=55 -> LEAVE (threshold_emergence)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[50, 30, 60, 70]], [41], [0.80]))]
+        events = tracker.process_frame(frame)
+        assert len(events) == 1
+        assert events[0].event_type == "LEAVE"
+        assert events[0].reason == "threshold_emergence"
+
+
+def test_near_miss_recorded_for_unmatched_track(temp_dir):
+    """Tracks lingering >= near_miss_min_frames without an event appear in latest_near_misses."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.7, 0.95), (0.7, 0.05)],
+            snapshot_dir=temp_dir,
+            track_buffer=2,
+            near_miss_min_frames=3,
+            tracker_point="centroid",
+        )
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+        for _ in range(4):
+            mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[35, 30, 45, 70]], [77], [0.7]))]
+            tracker.process_frame(frame)
+
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        collected = []
+        for _ in range(4):
+            tracker.process_frame(frame)
+            collected.extend(tracker.latest_near_misses)
+
+        assert len(collected) == 1
+        assert collected[0]["tracker_id"] == 77
+        assert collected[0]["frames_seen"] == 4
+
+
+def test_bipartite_stitching_preserves_two_people_identities(temp_dir):
+    """Two adjacent people lost briefly should stitch cleanly 1-to-1 without stealing origins."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.0, 0.5), (1.0, 0.5)],
+            snapshot_dir=temp_dir,
+            dead_zone_width=0.1,
+            tracker_point="centroid",
+            track_stitching=True,
+            track_stitching_max_frames=10,
+            track_stitching_max_dist=50.0,
+        )
+        frame = np.zeros((100, 200, 3), dtype=np.uint8)
+        # Person 1 on left starts OUTSIDE (y=20), Person 2 on right starts INSIDE (y=80)
+        mock_yolo.return_value.track.return_value = [
+            MockResult(boxes=MockBoxes([[20, 10, 40, 30], [140, 70, 160, 90]], [1, 2], [0.9, 0.9]))
+        ]
+        tracker.process_frame(frame)
+
+        # Both drop for 2 frames
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        tracker.process_frame(frame)
+        tracker.process_frame(frame)
+
+        # Reappear with new IDs 10 (near Person 1) and 20 (near Person 2)
+        mock_yolo.return_value.track.return_value = [
+            MockResult(boxes=MockBoxes([[25, 12, 45, 32], [142, 68, 162, 88]], [10, 20], [0.9, 0.9]))
+        ]
+        tracker.process_frame(frame)
+        assert tracker.track_confirmed_sides[10] == tracker.track_confirmed_sides[1] if 1 in tracker.track_confirmed_sides else True
+        assert tracker.track_meta[10].get("stitched") is True
+        assert tracker.track_meta[20].get("stitched") is True
+        # Person 1 started at y=20 (side -1 for A=(0,50)->B=(200,50)), Person 2 at y=80 (side +1)
+        assert tracker.track_confirmed_sides[10] == -1
+        assert tracker.track_confirmed_sides[20] == 1

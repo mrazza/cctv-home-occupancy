@@ -266,10 +266,12 @@ def draw_tracking_boxes(frame, tracker):
         box_color = COLOR_CYAN
         cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, 2, cv2.LINE_AA)
         
-        # Draw tracking anchor point (bottom-center footprint or centroid)
+        # Draw tracking anchor point (bottom-center footprint, upper_torso, or centroid)
         anchor_mode = getattr(tracker, "tracker_point", "bottom_center")
         if anchor_mode == "bottom_center":
             ax, ay = int((x1 + x2) / 2), y2
+        elif anchor_mode == "upper_torso":
+            ax, ay = int((x1 + x2) / 2), int(y1 + 0.35 * (y2 - y1))
         else:
             ax, ay = int((x1 + x2) / 2), int((y1 + y2) / 2)
         
@@ -352,9 +354,37 @@ def reload_config_settings(config_path: str, tracker: ObjectTracker) -> bool:
         tracker.track_buffer = CONFIG.track_buffer
         tracker.yolo_imgsz = CONFIG.yolo_imgsz
         tracker.yolo_device = CONFIG.yolo_device
-        
+        tracker.tracker_point = CONFIG.tracker_point.lower().strip()
+        tracker.track_stitching = CONFIG.track_stitching
+        tracker.track_stitching_max_frames = CONFIG.track_stitching_max_frames
+        tracker.track_stitching_max_dist = CONFIG.track_stitching_max_dist
+        tracker.track_high_thresh = CONFIG.track_high_thresh
+        tracker.track_low_thresh = CONFIG.track_low_thresh
+        tracker.new_track_thresh = CONFIG.new_track_thresh
+        tracker.track_match_thresh = CONFIG.track_match_thresh
+        tracker.detection_roi = CONFIG.detection_roi
+        tracker.tracking_roi = CONFIG.tracking_roi
+        tracker.min_person_height_frac = CONFIG.min_person_height_frac
+        tracker.min_track_frames = max(1, int(CONFIG.min_track_frames))
+        tracker.crossing_cooldown_frames = max(0, int(CONFIG.crossing_cooldown_frames))
+        tracker.crossing_mode = CONFIG.crossing_mode.lower().strip()
+        tracker.approach_zone = CONFIG.approach_zone
+        tracker.doorway_zone = CONFIG.doorway_zone
+        tracker.porch_visit_enabled = CONFIG.porch_visit_enabled
+        tracker.doorway_vanish_frames = max(1, int(CONFIG.doorway_vanish_frames))
+        tracker.doorway_emergence_enabled = CONFIG.doorway_emergence_enabled
+        tracker.near_miss_min_frames = max(1, int(CONFIG.near_miss_min_frames))
+
         # Re-create internal custom BoT-SORT YAML tracker config
-        tracker._tracker_config_path = tracker._create_tracker_config(tracker.track_buffer, tracker.snapshot_dir)
+        tracker._tracker_config_path = tracker._create_tracker_config(
+            tracker.track_buffer,
+            tracker.snapshot_dir,
+            conf=tracker.conf,
+            track_high_thresh=tracker.track_high_thresh,
+            track_low_thresh=tracker.track_low_thresh,
+            new_track_thresh=tracker.new_track_thresh,
+            match_thresh=tracker.track_match_thresh,
+        )
         logger.info("Configuration reloaded successfully!")
         return True
     except Exception as e:
@@ -400,12 +430,9 @@ def main():
 
     # Load initial config and set matching tracker settings
     logger.info(f"Initializing tracker utility with model: {args.model}")
-    tracker = ObjectTracker(
+    tracker = ObjectTracker.from_config(
+        CONFIG,
         model_name=args.model,
-        tripwire_line=CONFIG.tripwire_line,
-        snapshot_dir=CONFIG.snapshot_dir,
-        dead_zone_width=CONFIG.tripwire_dead_zone_width,
-        tripwire_strict_segment=CONFIG.tripwire_strict_segment,
         conf=args.conf,
         track_buffer=args.track_buffer,
         yolo_imgsz=args.yolo_imgsz,

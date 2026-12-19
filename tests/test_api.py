@@ -439,3 +439,47 @@ def test_get_current_frame_with_enhancement(reset_frame_registry):
     res_gamma = client.get("/frame?enhance_low_light=true&enhancement_method=gamma")
     assert res_gamma.status_code == 200
     assert res_gamma.headers["content-type"] == "image/jpeg"
+
+
+def test_api_path_traversal_rejected(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from src.api import _safe_resolve_path
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "snapshot_dir", str(tmp_path))
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", str(tmp_path))
+
+    # Router blocks encoded slashes (404) or handler blocks traversal (400)
+    assert client.get("/snapshot/..%2Fsecret.txt").status_code in (400, 404)
+    assert client.get("/clip/..%2Fsecret.mp4").status_code in (400, 404)
+    assert client.get("/snapshot/..secret.jpg").status_code == 400
+    assert client.get("/clip/..secret.mp4").status_code == 400
+
+    for bad in ("../secret.txt", "sub/file.jpg", "..\\evil.jpg", ""):
+        with pytest.raises(HTTPException) as exc_info:
+            _safe_resolve_path(str(tmp_path), bad)
+        assert exc_info.value.status_code == 400
+
+
+def test_api_status_includes_diagnostics():
+    from src.pipeline import OrchestratorRegistry
+
+    mock_orch = MagicMock()
+    mock_orch.state = "IDLE"
+    mock_orch.object_tracker.session_id = "diag-sess"
+    mock_orch.object_tracker.track_histories = {1: [(10.0, 20.0)]}
+    mock_orch.last_luminance = 42.5
+    mock_orch.last_roi_luminance = 19.2
+    mock_orch.effective_fps = 9.8
+    mock_orch.near_miss_count = 3
+
+    OrchestratorRegistry.set_instance(mock_orch)
+    resp = client.get("/status")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["full_luminance"] == 42.5
+    assert data["roi_luminance"] == 19.2
+    assert data["effective_fps"] == 9.8
+    assert data["active_tracks"] == 1
+    assert data["near_miss_count"] == 3
+    assert data["model_name"] is not None

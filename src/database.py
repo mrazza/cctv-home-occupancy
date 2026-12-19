@@ -31,11 +31,14 @@ class DatabaseManager:
     def init_db(self):
         """
         Initializes the database schema by creating presence_state and events_log tables.
-        Also inserts initial default state row if not already present, and applies automatic
-        schema migrations for optional telemetry columns (luminance, blur_metric).
+        Also inserts initial default state row if not already present, enables WAL mode,
+        creates query indexes, and applies automatic schema migrations (telemetry columns
+        and expanded event_type CHECK constraints for PORCH_VISIT / INFERRED_ENTER).
         """
         conn = self.get_connection()
         try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
             with conn:
                 # Table 1: presence_state (Single row table)
                 conn.execute("""
@@ -57,24 +60,69 @@ class DatabaseManager:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS events_log (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        event_type TEXT NOT NULL CHECK(event_type IN ('ENTER', 'LEAVE', 'FORCE_RESET')),
+                        event_type TEXT NOT NULL CHECK(event_type IN ('ENTER', 'LEAVE', 'FORCE_RESET', 'PORCH_VISIT', 'INFERRED_ENTER')),
                         tracker_id INTEGER,
                         confidence REAL,
                         timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                         snapshot_path TEXT,
                         session_id TEXT,
                         luminance REAL,
-                        blur_metric REAL
+                        blur_metric REAL,
+                        roi_luminance REAL
                     );
                 """)
 
-                # Schema migration check: ensure newly added columns exist in older database files
+                # Schema migration check: rebuild table if legacy CHECK constraint lacks PORCH_VISIT / INFERRED_ENTER
+                sql_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='events_log';"
+                ).fetchone()
+                table_sql = (sql_row["sql"] or "") if sql_row else ""
+
                 cur = conn.execute("PRAGMA table_info(events_log);")
                 existing_cols = {row["name"] for row in cur.fetchall()}
-                if "luminance" not in existing_cols:
-                    conn.execute("ALTER TABLE events_log ADD COLUMN luminance REAL;")
-                if "blur_metric" not in existing_cols:
-                    conn.execute("ALTER TABLE events_log ADD COLUMN blur_metric REAL;")
+
+                if "PORCH_VISIT" not in table_sql:
+                    conn.execute("""
+                        CREATE TABLE events_log_new (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            event_type TEXT NOT NULL CHECK(event_type IN ('ENTER', 'LEAVE', 'FORCE_RESET', 'PORCH_VISIT', 'INFERRED_ENTER')),
+                            tracker_id INTEGER,
+                            confidence REAL,
+                            timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            snapshot_path TEXT,
+                            session_id TEXT,
+                            luminance REAL,
+                            blur_metric REAL,
+                            roi_luminance REAL
+                        );
+                    """)
+                    target_cols = [
+                        "id", "event_type", "tracker_id", "confidence", "timestamp",
+                        "snapshot_path", "session_id", "luminance", "blur_metric", "roi_luminance"
+                    ]
+                    select_exprs = [col if col in existing_cols else f"NULL AS {col}" for col in target_cols]
+                    conn.execute(
+                        f"INSERT INTO events_log_new ({', '.join(target_cols)}) "
+                        f"SELECT {', '.join(select_exprs)} FROM events_log;"
+                    )
+                    conn.execute("DROP TABLE events_log;")
+                    conn.execute("ALTER TABLE events_log_new RENAME TO events_log;")
+                else:
+                    if "luminance" not in existing_cols:
+                        conn.execute("ALTER TABLE events_log ADD COLUMN luminance REAL;")
+                    if "blur_metric" not in existing_cols:
+                        conn.execute("ALTER TABLE events_log ADD COLUMN blur_metric REAL;")
+                    if "roi_luminance" not in existing_cols:
+                        conn.execute("ALTER TABLE events_log ADD COLUMN roi_luminance REAL;")
+
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_events_log_timestamp
+                    ON events_log(timestamp DESC, id DESC);
+                """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_events_log_session
+                    ON events_log(session_id);
+                """)
 
                 conn.commit()
         finally:
@@ -106,22 +154,13 @@ class DatabaseManager:
     def log_event(self, event_type: str, tracker_id: Optional[int] = None, 
                   confidence: Optional[float] = None, snapshot_path: Optional[str] = None,
                   session_id: Optional[str] = None, luminance: Optional[float] = None,
-                  blur_metric: Optional[float] = None) -> int:
+                  blur_metric: Optional[float] = None, roi_luminance: Optional[float] = None,
+                  impute_missing_arrivals: bool = False) -> int:
         """
-        Logs an ENTER or LEAVE event to the database and atomically updates occupancy and presence status.
-        Handles safe type casting of numpy values (int, float) before writing to the database.
-
-        Args:
-            event_type: The type of event ("ENTER", "LEAVE").
-            tracker_id: Optional ID of the associated object tracker track.
-            confidence: Optional confidence of the detection.
-            snapshot_path: Optional file path to the saved crop snapshot.
-            session_id: Optional UUID identifying the active tracker session.
-            luminance: Optional average frame luminance at the time of the event.
-            blur_metric: Optional Laplacian blur variance at the time of the event.
-
-        Returns:
-            The row ID of the inserted event log record.
+        Logs an event to the database and atomically updates occupancy and presence status.
+        PORCH_VISIT and INFERRED_ENTER do not alter occupancy directly.
+        When event_type == 'LEAVE' and impute_missing_arrivals=True while occupancy is 0,
+        an INFERRED_ENTER record is inserted first to maintain conservation of presence.
         """
         # Convert any numpy integers/floats or other convertible types to standard python types
         if tracker_id is not None:
@@ -132,11 +171,24 @@ class DatabaseManager:
             luminance = float(luminance)
         if blur_metric is not None:
             blur_metric = float(blur_metric)
+        if roi_luminance is not None:
+            roi_luminance = float(roi_luminance)
             
         conn = self.get_connection()
         try:
             with conn:
                 now = datetime.now().isoformat()
+
+                # Impute missing arrival when leaving from empty state
+                if event_type == "LEAVE" and impute_missing_arrivals:
+                    occ_row = conn.execute(
+                        "SELECT current_occupancy FROM presence_state WHERE id = 1"
+                    ).fetchone()
+                    if occ_row and occ_row["current_occupancy"] == 0:
+                        conn.execute("""
+                            INSERT INTO events_log (event_type, tracker_id, confidence, timestamp, snapshot_path, session_id, luminance, blur_metric, roi_luminance)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, ("INFERRED_ENTER", None, None, now, None, session_id, luminance, blur_metric, roi_luminance))
                 
                 # Determine change in occupancy
                 delta = 0
@@ -147,19 +199,20 @@ class DatabaseManager:
                     
                 # Log the event
                 cursor = conn.execute("""
-                    INSERT INTO events_log (event_type, tracker_id, confidence, timestamp, snapshot_path, session_id, luminance, blur_metric)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (event_type, tracker_id, confidence, now, snapshot_path, session_id, luminance, blur_metric))
+                    INSERT INTO events_log (event_type, tracker_id, confidence, timestamp, snapshot_path, session_id, luminance, blur_metric, roi_luminance)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (event_type, tracker_id, confidence, now, snapshot_path, session_id, luminance, blur_metric, roi_luminance))
                 event_id = cursor.lastrowid
                 
-                # Update state atomically using SQLite MAX and CASE to avoid check-then-act race conditions
-                conn.execute("""
-                    UPDATE presence_state
-                    SET current_occupancy = MAX(0, current_occupancy + ?),
-                        is_someone_home = CASE WHEN MAX(0, current_occupancy + ?) > 0 THEN 1 ELSE 0 END,
-                        last_updated = ?
-                    WHERE id = 1
-                """, (delta, delta, now))
+                # Update state atomically only when occupancy changes (preserve last_updated on PORCH_VISIT)
+                if delta != 0:
+                    conn.execute("""
+                        UPDATE presence_state
+                        SET current_occupancy = MAX(0, current_occupancy + ?),
+                            is_someone_home = CASE WHEN MAX(0, current_occupancy + ?) > 0 THEN 1 ELSE 0 END,
+                            last_updated = ?
+                        WHERE id = 1
+                    """, (delta, delta, now))
                 
                 conn.commit()
                 return event_id
@@ -207,7 +260,7 @@ class DatabaseManager:
         conn = self.get_connection()
         try:
             cursor = conn.execute("""
-                SELECT id, event_type, tracker_id, confidence, timestamp, snapshot_path, session_id, luminance, blur_metric
+                SELECT id, event_type, tracker_id, confidence, timestamp, snapshot_path, session_id, luminance, blur_metric, roi_luminance
                 FROM events_log
                 ORDER BY timestamp DESC, id DESC
                 LIMIT ?
@@ -223,7 +276,8 @@ class DatabaseManager:
                     snapshot_path=row["snapshot_path"],
                     session_id=row["session_id"],
                     luminance=row["luminance"],
-                    blur_metric=row["blur_metric"]
+                    blur_metric=row["blur_metric"],
+                    roi_luminance=row["roi_luminance"]
                 )
                 for row in rows
             ]

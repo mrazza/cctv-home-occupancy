@@ -33,7 +33,12 @@ def main():
     the background stream processing pipeline thread.
     """
     # Setup central logging first
-    setup_logging(log_level=CONFIG.log_level, log_file=CONFIG.log_file)
+    setup_logging(
+        log_level=CONFIG.log_level,
+        log_file=CONFIG.log_file,
+        max_bytes=CONFIG.log_max_bytes,
+        backup_count=CONFIG.log_backup_count
+    )
     logger.info("CCTV Monitoring Daemon starting...")
 
     parser = argparse.ArgumentParser(description="House Presence Monitoring System Daemon")
@@ -105,24 +110,16 @@ def main():
     orchestrator = None
     
     if not args.no_pipeline:
-        # Pass custom tripwire_line override to object tracker
+        # Pass custom overrides via from_config factories so all CONFIG fields propagate
         from src.object_tracker import ObjectTracker
-        tracker = ObjectTracker(
+        tracker = ObjectTracker.from_config(
+            CONFIG,
             model_name=args.model,
-            tripwire_line=tripwire_line,
-            snapshot_dir=CONFIG.snapshot_dir,
-            dead_zone_width=CONFIG.tripwire_dead_zone_width,
-            tripwire_strict_segment=CONFIG.tripwire_strict_segment,
-            conf=CONFIG.tracker_confidence,
-            track_buffer=CONFIG.track_buffer,
-            yolo_imgsz=CONFIG.yolo_imgsz,
-            yolo_device=CONFIG.yolo_device
+            tripwire_line=tripwire_line
         )
         from src.motion_detector import MotionDetector
-        detector = MotionDetector(
-            threshold=CONFIG.motion_threshold,
-            min_contour_area=CONFIG.motion_min_contour_area,
-            alpha=CONFIG.background_alpha,
+        detector = MotionDetector.from_config(
+            CONFIG,
             roi=motion_roi
         )
         orchestrator = PipelineOrchestrator(
