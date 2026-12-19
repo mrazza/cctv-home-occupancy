@@ -313,3 +313,62 @@ def test_load_config_phase2_env_vars(monkeypatch):
     assert cfg.track_stitching_max_dist == 150.0
     assert cfg.low_light_denoise_prefilter is False
     assert cfg.occupancy_impute_missing_arrivals is True
+
+
+def test_load_config_upgrade_env_vars(monkeypatch):
+    """Verifies new Phase 1-4 config fields map cleanly from environment variables."""
+    monkeypatch.setenv("CCTV_CONFIG_PATH", "non_existent.json")
+    monkeypatch.setenv("CCTV_LOG_MAX_BYTES", "5242880")
+    monkeypatch.setenv("CCTV_LOG_BACKUP_COUNT", "3")
+    monkeypatch.setenv("CCTV_TRACK_HIGH_THRESH", "0.22")
+    monkeypatch.setenv("CCTV_TRACK_LOW_THRESH", "0.07")
+    monkeypatch.setenv("CCTV_NEW_TRACK_THRESH", "0.21")
+    monkeypatch.setenv("CCTV_TRACK_MATCH_THRESH", "0.75")
+    monkeypatch.setenv("CCTV_DETECTION_ROI", "[0.3, 0.05, 1.0, 1.0]")
+    monkeypatch.setenv("CCTV_TRACKING_ROI", "[[0.3, 0.1], [1.0, 0.1], [1.0, 1.0]]")
+    monkeypatch.setenv("CCTV_MIN_PERSON_HEIGHT_FRAC", "0.15")
+    monkeypatch.setenv("CCTV_MIN_TRACK_FRAMES", "3")
+    monkeypatch.setenv("CCTV_CROSSING_COOLDOWN_FRAMES", "20")
+    monkeypatch.setenv("CCTV_CROSSING_MODE", "doorway_corridor")
+    monkeypatch.setenv("CCTV_APPROACH_ZONE", "[[0.35, 0.2], [0.68, 0.2], [0.68, 0.99], [0.35, 0.99]]")
+    monkeypatch.setenv("CCTV_DOORWAY_ZONE", "[[0.70, 0.15], [0.99, 0.15], [0.99, 0.99], [0.70, 0.99]]")
+    monkeypatch.setenv("CCTV_PORCH_VISIT_ENABLED", "true")
+    monkeypatch.setenv("CCTV_DOORWAY_VANISH_FRAMES", "25")
+    monkeypatch.setenv("CCTV_DOORWAY_EMERGENCE_ENABLED", "false")
+    monkeypatch.setenv("CCTV_DIAGNOSTIC_CLIP_POST_SECONDS", "2.5")
+    monkeypatch.setenv("CCTV_NEAR_MISS_CLIP_ENABLED", "true")
+    monkeypatch.setenv("CCTV_NEAR_MISS_CLIP_DIR", "diag/nm")
+    monkeypatch.setenv("CCTV_NEAR_MISS_MIN_FRAMES", "10")
+    monkeypatch.setenv("CCTV_NEAR_MISS_COOLDOWN_SECONDS", "45")
+    monkeypatch.setenv("CCTV_RTSP_TRANSPORT", "tcp")
+    monkeypatch.setenv("CCTV_MOTION_DETECT_SHADOWS", "false")
+    monkeypatch.setenv("CCTV_MOTION_MIN_CONSECUTIVE_FRAMES", "3")
+    monkeypatch.setenv("CCTV_MOTION_PREROLL_SECONDS", "2.0")
+
+    cfg = load_config()
+    assert cfg.log_max_bytes == 5242880
+    assert cfg.log_backup_count == 3
+    assert cfg.track_high_thresh == 0.22
+    assert cfg.track_low_thresh == 0.07
+    assert cfg.new_track_thresh == 0.21
+    assert cfg.track_match_thresh == 0.75
+    assert cfg.detection_roi == [0.3, 0.05, 1.0, 1.0]
+    assert cfg.tracking_roi == [(0.3, 0.1), (1.0, 0.1), (1.0, 1.0)]
+    assert cfg.min_person_height_frac == 0.15
+    assert cfg.min_track_frames == 3
+    assert cfg.crossing_cooldown_frames == 20
+    assert cfg.crossing_mode == "doorway_corridor"
+    assert len(cfg.approach_zone) == 4
+    assert len(cfg.doorway_zone) == 4
+    assert cfg.porch_visit_enabled is True
+    assert cfg.doorway_vanish_frames == 25
+    assert cfg.doorway_emergence_enabled is False
+    assert cfg.diagnostic_clip_post_seconds == 2.5
+    assert cfg.near_miss_clip_enabled is True
+    assert cfg.near_miss_clip_dir == "diag/nm"
+    assert cfg.near_miss_min_frames == 10
+    assert cfg.near_miss_cooldown_seconds == 45.0
+    assert cfg.rtsp_transport == "tcp"
+    assert cfg.motion_detect_shadows is False
+    assert cfg.motion_min_consecutive_frames == 3
+    assert cfg.motion_preroll_seconds == 2.0

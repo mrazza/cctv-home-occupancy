@@ -130,6 +130,9 @@ The system is highly configurable. You can specify settings via a JSON configura
 | `motion_roi` | `CCTV_MOTION_ROI` | `null` | Region of interest for motion detection. Array of normalized coordinates, e.g. `[[x1,y1],[x2,y2],...]`. If `null`, uses full frame. |
 | `motion_subtractor_type` | `CCTV_MOTION_SUBTRACTOR_TYPE` | `diff` | Background subtraction method: `'diff'` (running average) or `'mog2'` (Gaussian Mixture Model). |
 | `motion_adaptive_threshold` | `CCTV_MOTION_ADAPTIVE_THRESHOLD` | `true` | Dynamically scale pixel differencing threshold and min contour area in low-light conditions. |
+| `motion_detect_shadows` | `CCTV_MOTION_DETECT_SHADOWS` | `true` | Enable MOG2 shadow detection and filter out shadow pixels (`127`) so cast shadows and minor illumination changes do not trigger motion. |
+| `motion_min_consecutive_frames` | `CCTV_MOTION_MIN_CONSECUTIVE_FRAMES` | `1` | Number of consecutive motion frames required to trigger motion (set to `2` to suppress single-frame glitches). |
+| `motion_preroll_seconds` | `CCTV_MOTION_PREROLL_SECONDS` | `1.5` | Seconds of buffered pre-roll frames to replay through `ObjectTracker` on `IDLE -> ACTIVE` transition (`0.0` to disable). |
 
 #### 🌙 Low-Light Pre-Processing & Telemetry Settings
 
@@ -148,8 +151,14 @@ The system is highly configurable. You can specify settings via a JSON configura
 | :--- | :--- | :--- | :--- |
 | `diagnostic_clip_enabled` | `CCTV_DIAGNOSTIC_CLIP_ENABLED` | `false` | Whether to save short diagnostic video clips of detected crossing events. |
 | `diagnostic_clip_dir` | `CCTV_DIAGNOSTIC_CLIP_DIR` | `diagnostics/clips` | Directory path where diagnostic video clips are stored. |
-| `diagnostic_clip_duration` | `CCTV_DIAGNOSTIC_CLIP_DURATION` | `5` | Duration in seconds of saved diagnostic video clips. |
-| `diagnostic_clip_low_light_only` | `CCTV_DIAGNOSTIC_CLIP_LOW_LIGHT_ONLY` | `true` | Only record diagnostic video clips when ambient frame luminance $< 	ext{threshold}$. |
+| `diagnostic_clip_duration` | `CCTV_DIAGNOSTIC_CLIP_DURATION` | `5` | Duration in seconds of pre-event diagnostic video clips. |
+| `diagnostic_clip_post_seconds` | `CCTV_DIAGNOSTIC_CLIP_POST_SECONDS` | `0.0` | Additional seconds to capture after an event fires. |
+| `diagnostic_clip_low_light_only` | `CCTV_DIAGNOSTIC_CLIP_LOW_LIGHT_ONLY` | `true` | Only record diagnostic video clips when ambient frame luminance $< \text{threshold}$. |
+| `near_miss_clip_enabled` | `CCTV_NEAR_MISS_CLIP_ENABLED` | `false` | Save diagnostic clips + trajectory JSON when an ROI track expires without firing an event. |
+| `near_miss_clip_dir` | `CCTV_NEAR_MISS_CLIP_DIR` | `diagnostics/near_miss` | Directory path for near-miss clips and metadata JSON. |
+| `near_miss_min_frames` | `CCTV_NEAR_MISS_MIN_FRAMES` | `8` | Minimum tracked frames for an unmatched track to qualify as a near-miss. |
+| `near_miss_cooldown_seconds` | `CCTV_NEAR_MISS_COOLDOWN_SECONDS` | `30.0` | Minimum seconds between consecutive near-miss clip captures. |
+| `rtsp_transport` | `CCTV_RTSP_TRANSPORT` | `"tcp"` | FFmpeg RTSP transport hint (`"tcp"`, `"udp"`, or `null`). |
 
 #### 📐 Tripwire & Line-Crossing Settings
 
@@ -158,8 +167,23 @@ The system is highly configurable. You can specify settings via a JSON configura
 | `tripwire_line` | `CCTV_TRIPWIRE_LINE` | `[[0.2, 0.5], [0.8, 0.5]]` | Coordinates of the tripwire line segment `[[x1, y1], [x2, y2]]` normalized between `0.0` and `1.0`. |
 | `tripwire_dead_zone_width` | `CCTV_DEAD_ZONE_WIDTH` | `0.05` | Width of the hysteresis dead zone around the tripwire, as a fraction of frame height. |
 | `tripwire_strict_segment` | `CCTV_TRIPWIRE_STRICT_SEGMENT` | `false` | If `true`, requires the centroid projection to fall strictly within the tripwire line segment to register a crossing. |
-| `tracker_point` | `CCTV_TRACKER_POINT` | `"bottom_center"` | Anchor point on bounding box for zone crossing: `"bottom_center"` (feet floor contact) or `"centroid"`. |
-| `track_stitching` | `CCTV_TRACK_STITCHING` | `true` | Whether to stitch fragmented track IDs across the threshold zone if dropped temporarily. |
+| `tracker_point` | `CCTV_TRACKER_POINT` | `"bottom_center"` | Anchor point on bounding box for zone crossing: `"bottom_center"`, `"upper_torso"` (recommended when lower bodies/feet are occluded), or `"centroid"`. |
+| `track_high_thresh` | `CCTV_TRACK_HIGH_THRESH` | `null` | BoT-SORT first-stage threshold (`max(tracker_confidence, 0.20)` when `null`). |
+| `track_low_thresh` | `CCTV_TRACK_LOW_THRESH` | `null` | BoT-SORT second-stage threshold (`min(0.10, tracker_confidence)` when `null`). |
+| `new_track_thresh` | `CCTV_NEW_TRACK_THRESH` | `null` | BoT-SORT new-track init threshold (`max(tracker_confidence, 0.20)` when `null`). |
+| `track_match_thresh` | `CCTV_TRACK_MATCH_THRESH` | `0.8` | BoT-SORT association matching threshold. |
+| `detection_roi` | `CCTV_DETECTION_ROI` | `null` | Optional normalized crop rectangle `[x1, y1, x2, y2]` applied before YOLO inference to exclude irrelevant background areas. |
+| `tracking_roi` | `CCTV_TRACKING_ROI` | `null` | Optional normalized polygon `[[x, y], ...]` filtering which tracks enter the crossing state machine. |
+| `min_person_height_frac` | `CCTV_MIN_PERSON_HEIGHT_FRAC` | `0.0` | Minimum bounding box height fraction of frame height to accept a detection. |
+| `min_track_frames` | `CCTV_MIN_TRACK_FRAMES` | `1` | Minimum frames a track must be observed before triggering a crossing event. |
+| `crossing_cooldown_frames` | `CCTV_CROSSING_COOLDOWN_FRAMES` | `15` | Minimum frames before the same track ID can emit another crossing event. |
+| `crossing_mode` | `CCTV_CROSSING_MODE` | `"dual_zone"` | Crossing engine: `"dual_zone"` (tripwire + dead zone) or `"doorway_corridor"` (zone & trajectory state machine with `PORCH_VISIT`). |
+| `approach_zone` | `CCTV_APPROACH_ZONE` | `null` | Normalized polygon for the exterior approach zone in `"doorway_corridor"` mode. |
+| `doorway_zone` | `CCTV_DOORWAY_ZONE` | `null` | Normalized polygon for the doorway/entryway zone in `"doorway_corridor"` mode. |
+| `porch_visit_enabled` | `CCTV_PORCH_VISIT_ENABLED` | `true` | In `"doorway_corridor"` mode, classify brief `APPROACH -> DOORWAY -> APPROACH` turnarounds as `PORCH_VISIT` (0 occupancy change). |
+| `doorway_vanish_frames` | `CCTV_DOORWAY_VANISH_FRAMES` | `20` | Frames absent in/near the doorway before confirming an `ENTER` event in `"doorway_corridor"` mode. |
+| `doorway_emergence_enabled` | `CCTV_DOORWAY_EMERGENCE_ENABLED` | `true` | In `"doorway_corridor"` mode, infer `LEAVE` when a track emerges from the doorway moving toward approach. |
+| `track_stitching` | `CCTV_TRACK_STITCHING` | `true` | Whether to stitch fragmented track IDs across the threshold zone (velocity-extrapolated bipartite matching via `lap`). |
 | `track_stitching_max_frames` | `CCTV_TRACK_STITCHING_MAX_FRAMES` | `30` | Maximum frame gap to stitch dropped tracks across the threshold. |
 | `track_stitching_max_dist` | `CCTV_TRACK_STITCHING_MAX_DIST` | `120.0` | Maximum Euclidean pixel distance between dropped track and new track to stitch. |
 | `low_light_denoise_prefilter` | `CCTV_LOW_LIGHT_DENOISE_PREFILTER` | `true` | Apply 3x3 Gaussian pre-smoothing on luminance channel to prevent sensor grain amplification before CLAHE. |
@@ -178,8 +202,10 @@ The system is highly configurable. You can specify settings via a JSON configura
 | JSON Key | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `log_level` | `CCTV_LOG_LEVEL` | `INFO` | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL). |
-| `log_file` | `CCTV_LOG_FILE` | `logs/cctv.log` | Path to log file. Use `null` or empty to disable file logging. |
-| `db_path` | `CCTV_DB_PATH` | `db/presence.db` | Path to SQLite presence database file. |
+| `log_file` | `CCTV_LOG_FILE` | `logs/cctv.log` | Path to rotating log file. Use `null` or empty to disable file logging. |
+| `log_max_bytes` | `CCTV_LOG_MAX_BYTES` | `10485760` | Maximum size in bytes per rotating log file (default 10 MB). |
+| `log_backup_count` | `CCTV_LOG_BACKUP_COUNT` | `5` | Number of rotated backup log files to retain. |
+| `db_path` | `CCTV_DB_PATH` | `db/presence.db` | Path to SQLite presence database file (WAL mode enabled automatically). |
 | `snapshot_dir` | `CCTV_SNAPSHOT_DIR` | `snapshots` | Directory path where face/body crops are stored. |
 
 #### 🔗 Webhook Settings
@@ -301,6 +327,15 @@ python visualize_tracker.py --rtsp "path/to/test_video.mp4"
 * **[T]**: Toggle visibility of the Tripwire & Dead Zone layers.
 * **[H]**: Toggle visibility of the historical centroid trail layers.
 * **[Q] or [ESC]**: Quit the utility.
+
+---
+
+### 3. Offline Evaluation Benchmark (`tools/evaluate_clips.py`)
+
+Replay recorded diagnostic clips through different models, ROI crops, anchor points, and crossing engines to measure recall, false/extra events, track noise, and CPU inference latency:
+```bash
+python tools/evaluate_clips.py --config config.json --manifest benchmarks/manifest.json --mode all
+```
 
 ---
 

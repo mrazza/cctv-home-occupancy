@@ -106,7 +106,7 @@ def test_motion_detector_invalid_roi():
     assert detector.detect(frame_motion) is True
 
 def test_motion_detector_mog2_subtractor():
-    """Verifies MOG2 background subtractor detects moving foreground."""
+    """Verifies MOG2 background subtractor detects moving foreground and preserves model on soft reset."""
     detector = MotionDetector(threshold=0.01, min_contour_area=10, subtractor_type="mog2")
     
     # Train background with black frames
@@ -119,9 +119,15 @@ def test_motion_detector_mog2_subtractor():
     frame_motion[20:80, 20:80, :] = 255
     assert detector.detect(frame_motion) is True
 
-    # Reset
+    # Soft reset preserves learned MOG2 background instance
+    orig_mog2 = detector._mog2
     detector.reset()
+    assert detector._mog2 is orig_mog2
+
+    # Hard reset rebuilds MOG2 background instance
+    detector.reset(hard=True)
     assert detector._mog2 is not None
+    assert detector._mog2 is not orig_mog2
 
 def test_motion_detector_adaptive_low_light():
     """Verifies that in low-light conditions, adaptive thresholding detects subtle movement."""
@@ -147,3 +153,50 @@ def test_motion_detector_empty_frame():
     detector = MotionDetector()
     assert detector.detect(None) is False
     assert detector.detect(np.array([])) is False
+
+
+def test_motion_detector_mog2_filters_shadow_pixels():
+    """MOG2 shadow pixels (value 127) must be excluded when thresholding at 200."""
+    from unittest.mock import MagicMock
+
+    detector = MotionDetector(
+        threshold=0.01,
+        min_contour_area=10,
+        subtractor_type="mog2",
+        detect_shadows=True,
+    )
+    mock_mog2 = MagicMock()
+    # Mask contains only shadow value 127
+    mock_mog2.apply.return_value = np.full((100, 100), 127, dtype=np.uint8)
+    detector._mog2 = mock_mog2
+
+    frame = np.full((100, 100, 3), 80, dtype=np.uint8)
+    assert detector.detect(frame) is False
+
+    # Mask contains true foreground value 255 -> triggers motion
+    mock_fg = np.zeros((100, 100), dtype=np.uint8)
+    mock_fg[20:80, 20:80] = 255
+    mock_mog2.apply.return_value = mock_fg
+    assert detector.detect(frame) is True
+
+
+def test_motion_detector_consecutive_frame_debounce():
+    """min_consecutive_frames=2 suppresses a 1-frame spike and triggers on 2 consecutive frames."""
+    detector = MotionDetector(
+        threshold=0.01,
+        min_contour_area=10,
+        alpha=0.01,
+        min_consecutive_frames=2,
+    )
+    bg = np.zeros((100, 100, 3), dtype=np.uint8)
+    motion = np.zeros((100, 100, 3), dtype=np.uint8)
+    motion[25:75, 25:75, :] = 255
+
+    detector.detect(bg)
+    # Single spike -> suppressed
+    assert detector.detect(motion) is False
+    # Back to static -> counter resets
+    assert detector.detect(bg) is False
+    # Two consecutive motion frames -> 1st False, 2nd True
+    assert detector.detect(motion) is False
+    assert detector.detect(motion) is True

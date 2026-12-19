@@ -130,3 +130,7 @@ snapshots/
 
 # Runtime config (may contain credentials like RTSP URLs)
 config.json
+
+# Evaluation benchmarks & diagnostic recordings
+benchmarks/
+diagnostics/

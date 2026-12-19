@@ -166,10 +166,15 @@ def draw_tracked_person(
     cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2, cv2.LINE_AA)
     
     # Calculate anchor point
-    if tracker_point.lower().strip() == "bottom_center":
+    mode = tracker_point.lower().strip()
+    if mode == "bottom_center":
         ax = int((x1 + x2) / 2.0)
         ay = int(y2)
         anchor_name = "Foot"
+    elif mode == "upper_torso":
+        ax = int((x1 + x2) / 2.0)
+        ay = int(y1 + 0.35 * (y2 - y1))
+        anchor_name = "Torso"
     else:
         ax = int((x1 + x2) / 2.0)
         ay = int((y1 + y2) / 2.0)
@@ -193,5 +198,51 @@ def draw_tracked_person(
     tag_y = max(18, y1 - 6)
     cv2.rectangle(frame, (x1, tag_y - lh - 4), (x1 + lw + 6, tag_y + 2), (0, 0, 0), -1)
     cv2.putText(frame, label_text, (x1 + 3, tag_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1, cv2.LINE_AA)
+
+    return frame
+
+
+def draw_corridor_zones(
+    frame: np.ndarray,
+    approach_zone=None,
+    doorway_zone=None,
+    detection_roi=None,
+    show_labels: bool = True
+) -> np.ndarray:
+    """
+    Draws the doorway_corridor state machine polygons (APPROACH exterior zone,
+    DOORWAY interior zone) and optional detection_roi crop rectangle.
+    """
+    if frame is None or frame.size == 0:
+        return frame
+
+    h, w, _ = frame.shape
+
+    def _draw_poly(poly_norm, color, label):
+        if not poly_norm or len(poly_norm) < 3:
+            return
+        pts = np.array([[int(p[0] * w), int(p[1] * h)] for p in poly_norm], dtype=np.int32)
+        overlay = frame.copy()
+        cv2.fillPoly(overlay, [pts], color)
+        cv2.addWeighted(overlay, 0.16, frame, 0.84, 0, frame)
+        cv2.polylines(frame, [pts], True, color, 2, cv2.LINE_AA)
+        if show_labels:
+            lx = int(np.mean(pts[:, 0]))
+            ly = int(np.mean(pts[:, 1]))
+            cv2.putText(frame, label, (max(5, lx - 45), max(18, ly)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA)
+
+    _draw_poly(approach_zone, (0, 140, 255), "APPROACH (-1)")
+    _draw_poly(doorway_zone, (0, 230, 100), "DOORWAY (+1)")
+
+    if detection_roi and len(detection_roi) == 4:
+        x1 = int(detection_roi[0] * w)
+        y1 = int(detection_roi[1] * h)
+        x2 = int(detection_roi[2] * w)
+        y2 = int(detection_roi[3] * h)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 255, 0), 2, cv2.LINE_AA)
+        if show_labels:
+            cv2.putText(frame, "DETECTION ROI", (x1 + 6, max(18, y1 + 18)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 0), 1, cv2.LINE_AA)
 
     return frame

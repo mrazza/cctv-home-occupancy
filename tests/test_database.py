@@ -178,3 +178,75 @@ def test_database_schema_migration_legacy_db(temp_dir):
     assert len(events) == 1
     assert events[0].luminance == 35.0
     assert events[0].blur_metric == 88.0
+
+
+def test_database_migration_preserves_rows_and_allows_porch_visit(temp_dir):
+    """Ensures legacy CHECK constraints are rebuilt atomically without losing existing rows."""
+    import os
+    import sqlite3
+
+    legacy_db_path = os.path.join(temp_dir, "legacy_check.db")
+    conn = sqlite3.connect(legacy_db_path)
+    with conn:
+        conn.execute("""
+            CREATE TABLE presence_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                is_someone_home BOOLEAN NOT NULL DEFAULT 0,
+                current_occupancy INTEGER NOT NULL DEFAULT 0,
+                last_updated DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        conn.execute("""
+            CREATE TABLE events_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL CHECK(event_type IN ('ENTER', 'LEAVE', 'FORCE_RESET')),
+                tracker_id INTEGER,
+                confidence REAL,
+                timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                snapshot_path TEXT,
+                session_id TEXT,
+                luminance REAL,
+                blur_metric REAL
+            );
+        """)
+        conn.execute("INSERT INTO presence_state (id, is_someone_home, current_occupancy) VALUES (1, 1, 2);")
+        conn.execute(
+            "INSERT INTO events_log (event_type, tracker_id, confidence, luminance, blur_metric) VALUES ('ENTER', 7, 0.85, 60.0, 200.0);"
+        )
+        conn.commit()
+    conn.close()
+
+    db = DatabaseManager(legacy_db_path)
+    state_before = db.get_current_state()
+    assert state_before.current_occupancy == 2
+
+    pv_id = db.log_event("PORCH_VISIT", tracker_id=8, confidence=0.6, roi_luminance=24.5)
+    assert pv_id > 0
+
+    state_after = db.get_current_state()
+    assert state_after.current_occupancy == 2
+    assert state_after.last_updated == state_before.last_updated
+
+    events = db.get_recent_events(limit=5)
+    assert len(events) == 2
+    assert events[0].event_type == "PORCH_VISIT"
+    assert events[0].roi_luminance == 24.5
+    assert events[1].tracker_id == 7
+
+    conn = db.get_connection()
+    journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+    conn.close()
+    assert journal_mode.lower() == "wal"
+
+
+def test_database_impute_missing_arrivals(db_manager):
+    """When LEAVE occurs at occupancy 0 with impute_missing_arrivals=True, INFERRED_ENTER is logged first."""
+    db_manager.log_event("LEAVE", tracker_id=12, confidence=0.77, roi_luminance=30.0, impute_missing_arrivals=True)
+    state = db_manager.get_current_state()
+    assert state.current_occupancy == 0
+    assert state.is_someone_home is False
+
+    events = db_manager.get_recent_events(limit=5)
+    assert len(events) == 2
+    types = {e.event_type for e in events}
+    assert types == {"LEAVE", "INFERRED_ENTER"}

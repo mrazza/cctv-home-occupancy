@@ -11,12 +11,22 @@ from src.config import CONFIG
 logger = logging.getLogger(__name__)
 
 class ThreadedVideoReader:
+    @staticmethod
+    def _configure_rtsp_transport(src: str):
+        """Sets low-latency RTSP transport options for FFmpeg backend before opening capture."""
+        if src.startswith("rtsp://") and CONFIG.rtsp_transport:
+            os.environ.setdefault(
+                "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                f"rtsp_transport;{CONFIG.rtsp_transport}|fflags;nobuffer|flags;low_delay"
+            )
+
     def __init__(self, src: str, buffer_size: Optional[int] = None, rolling_buffer_seconds: float = 10.0, fps_estimate: int = 10):
         """
         Thread-safe background video reader to always retrieve the freshest frame,
         with an integrated rolling circular buffer for diagnostic video clip generation.
         """
         self.src = src
+        self._configure_rtsp_transport(src)
         self.cap = cv2.VideoCapture(src)
         
         # Configure buffer size
@@ -31,8 +41,12 @@ class ThreadedVideoReader:
         self._last_read_time = time.time()
         self._frame_count = 0
         
-        # Rolling frame circular buffer for telemetry / diagnostic clips
-        max_buffered = int(max(10, rolling_buffer_seconds * fps_estimate))
+        # Rolling frame circular buffer sized for native camera FPS (up to ~25 FPS)
+        needed_seconds = max(
+            rolling_buffer_seconds,
+            CONFIG.diagnostic_clip_duration + CONFIG.diagnostic_clip_post_seconds + 2.0,
+        )
+        max_buffered = int(max(30, needed_seconds * max(fps_estimate, 25)))
         self.frame_buffer: deque[Tuple[float, cv2.Mat]] = deque(maxlen=max_buffered)
         
         # Aspect ratio correction parameters
@@ -195,24 +209,32 @@ class ThreadedVideoReader:
 
             first_frame = frames[0][1]
             h, w = first_frame.shape[:2]
+
+            # Compute actual capture FPS from buffered frame timestamps to avoid slow-motion playback
+            write_fps = float(fps)
+            if len(frames) >= 2:
+                span = frames[-1][0] - frames[0][0]
+                if span > 0.1:
+                    write_fps = max(1.0, min(60.0, (len(frames) - 1) / span))
+
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            writer = cv2.VideoWriter(filepath, fourcc, float(fps), (w, h))
+            writer = cv2.VideoWriter(filepath, fourcc, write_fps, (w, h))
 
             if not writer.isOpened():
                 # Fallback to AVI / XVID if MP4 fourcc fails on some systems
                 filename = f"{prefix}_{timestamp_str}.avi"
                 filepath = os.path.join(output_dir, filename)
                 fourcc = cv2.VideoWriter_fourcc(*'XVID')
-                writer = cv2.VideoWriter(filepath, fourcc, float(fps), (w, h))
+                writer = cv2.VideoWriter(filepath, fourcc, write_fps, (w, h))
 
             for _, frame_img in frames:
                 writer.write(frame_img)
             writer.release()
 
             # Convert to web-streamable H.264 if ffmpeg is available
+            h264_tmp = filepath + ".h264.mp4"
             try:
                 import subprocess
-                h264_tmp = filepath + ".h264.mp4"
                 cmd = [
                     "ffmpeg", "-y", "-i", filepath,
                     "-c:v", "libx264", "-preset", "ultrafast",
@@ -222,10 +244,16 @@ class ThreadedVideoReader:
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if res.returncode == 0 and os.path.exists(h264_tmp):
                     os.replace(h264_tmp, filepath)
+                elif os.path.exists(h264_tmp):
+                    os.remove(h264_tmp)
             except Exception:
-                pass
+                if os.path.exists(h264_tmp):
+                    try:
+                        os.remove(h264_tmp)
+                    except OSError:
+                        pass
 
-            logger.info(f"Diagnostic video clip saved to: {filepath} ({len(frames)} frames)")
+            logger.info(f"Diagnostic video clip saved to: {filepath} ({len(frames)} frames @ {write_fps:.1f} FPS)")
             return filepath
         except Exception:
             logger.exception("Failed to write diagnostic video clip.")

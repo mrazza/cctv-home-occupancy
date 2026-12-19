@@ -10,10 +10,12 @@ class MotionDetector:
                  roi: Optional[list[tuple[float, float]]] = None,
                  subtractor_type: str = "diff",
                  adaptive_threshold: bool = True,
-                 low_light_threshold: float = 50.0):
+                 low_light_threshold: float = 50.0,
+                 detect_shadows: bool = True,
+                 min_consecutive_frames: int = 1):
         """
         Fast Motion Detector supporting running average frame differencing and adaptive MOG2 subtraction,
-        with dynamic sensitivity scaling for low-light conditions.
+        with dynamic sensitivity scaling for low-light conditions, MOG2 shadow filtering, and debounce.
         
         Args:
             threshold: Fraction of frame pixels that must be different to classify as motion (0.0 to 1.0)
@@ -23,6 +25,8 @@ class MotionDetector:
             subtractor_type: "diff" (frame differencing with running average) or "mog2" (Gaussian Mixture Model)
             adaptive_threshold: Whether to dynamically scale detection threshold based on ambient luminance.
             low_light_threshold: Luminance threshold (0-255) below which sensitivity is boosted.
+            detect_shadows: Enable MOG2 shadow detection and exclude shadow pixels (127) from motion.
+            min_consecutive_frames: Number of consecutive frames exceeding threshold required to trigger motion.
         """
         self.threshold = threshold
         self.min_contour_area = min_contour_area
@@ -31,24 +35,51 @@ class MotionDetector:
         self.subtractor_type = subtractor_type.lower().strip()
         self.adaptive_threshold = adaptive_threshold
         self.low_light_threshold = low_light_threshold
+        self.detect_shadows = detect_shadows
+        self.min_consecutive_frames = max(1, int(min_consecutive_frames))
         
         self.background_accumulator: Optional[np.ndarray] = None
         self._mask_cache: Optional[np.ndarray] = None
         self._roi_area: Optional[int] = None
         self._mog2 = None
+        self._consecutive_motion_frames: int = 0
         
         if self.subtractor_type == "mog2":
-            self._mog2 = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=16, detectShadows=False)
+            self._mog2 = cv2.createBackgroundSubtractorMOG2(
+                history=300, varThreshold=16, detectShadows=self.detect_shadows
+            )
 
-    def reset(self):
+    @classmethod
+    def from_config(cls, config, **overrides) -> "MotionDetector":
+        """Constructs a MotionDetector using all relevant fields from CameraConfig."""
+        params = {
+            "threshold": config.motion_threshold,
+            "min_contour_area": config.motion_min_contour_area,
+            "alpha": config.background_alpha,
+            "roi": config.motion_roi,
+            "subtractor_type": config.motion_subtractor_type,
+            "adaptive_threshold": config.motion_adaptive_threshold,
+            "low_light_threshold": config.low_light_threshold,
+            "detect_shadows": config.motion_detect_shadows,
+            "min_consecutive_frames": config.motion_min_consecutive_frames,
+        }
+        params.update(overrides)
+        return cls(**params)
+
+    def reset(self, hard: bool = False):
         """
         Resets the accumulated background model and clears ROI binary mask/area caches.
+        For MOG2, preserves the learned background model across routine ACTIVE -> IDLE
+        transitions unless hard=True (or the subtractor has not been created yet).
         """
         self.background_accumulator = None
         self._mask_cache = None
         self._roi_area = None
-        if self.subtractor_type == "mog2":
-            self._mog2 = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=16, detectShadows=False)
+        self._consecutive_motion_frames = 0
+        if self.subtractor_type == "mog2" and (hard or self._mog2 is None):
+            self._mog2 = cv2.createBackgroundSubtractorMOG2(
+                history=300, varThreshold=16, detectShadows=self.detect_shadows
+            )
 
     def detect(self, frame: np.ndarray) -> bool:
         """
@@ -107,14 +138,17 @@ class MotionDetector:
 
         if self.subtractor_type == "mog2":
             if self._mog2 is None:
-                self._mog2 = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=16, detectShadows=False)
+                self._mog2 = cv2.createBackgroundSubtractorMOG2(
+                    history=300, varThreshold=16, detectShadows=self.detect_shadows
+                )
             if self.adaptive_threshold and lum < self.low_light_threshold and self.low_light_threshold > 0:
                 scale_ratio = max(0.48, lum / self.low_light_threshold)
                 self._mog2.setVarThreshold(max(8.0, 16.0 * scale_ratio))
             else:
                 self._mog2.setVarThreshold(16.0)
             fg_mask = self._mog2.apply(blurred)
-            thresh = cv2.threshold(fg_mask, 127, 255, cv2.THRESH_BINARY)[1]
+            # Threshold at 200 so MOG2 shadow pixels (127) are filtered out while foreground (255) is kept
+            thresh = cv2.threshold(fg_mask, 200, 255, cv2.THRESH_BINARY)[1]
             dilated = cv2.dilate(thresh, None, iterations=2)
         else:
             # Initialize background model with first frame
@@ -152,4 +186,9 @@ class MotionDetector:
             
         motion_fraction = total_motion_area / total_pixels
 
-        return bool(motion_fraction >= self.threshold)
+        raw_motion = bool(motion_fraction >= self.threshold)
+        if raw_motion:
+            self._consecutive_motion_frames += 1
+        else:
+            self._consecutive_motion_frames = 0
+        return self._consecutive_motion_frames >= self.min_consecutive_frames

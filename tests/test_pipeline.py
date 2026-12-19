@@ -736,3 +736,112 @@ def test_pipeline_diagnostic_clip_triggered(db_manager, monkeypatch, temp_dir):
     time.sleep(0.1)
 
     assert mock_reader.save_diagnostic_clip.called is True
+
+
+def test_pipeline_roi_luminance_and_near_miss(db_manager, monkeypatch, temp_dir):
+    """Pipeline records roi_luminance telemetry and triggers near-miss diagnostic capture."""
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "near_miss_clip_enabled", True)
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", temp_dir)
+    monkeypatch.setattr(CONFIG, "near_miss_cooldown_seconds", 0.0)
+    monkeypatch.setattr(CONFIG, "motion_roi", [(0.5, 0.0), (1.0, 1.0)])
+    monkeypatch.setattr(CONFIG, "doorway_zone", None)
+
+    mock_md = MagicMock(spec=MotionDetector)
+    mock_md.detect.return_value = True
+    mock_ot = MagicMock(spec=ObjectTracker)
+    mock_ot.session_id = "nm-sess"
+    mock_ot.track_histories = {}
+    mock_ot.process_frame.return_value = []
+    mock_ot.latest_near_misses = [{
+        "tracker_id": 55,
+        "frames_seen": 10,
+        "origin_zone": -1,
+        "last_side": -1,
+        "max_conf": 0.44,
+        "first_point": [50.0, 40.0],
+        "last_point": [70.0, 40.0],
+        "trajectory": [[50.0, 40.0], [70.0, 40.0]],
+    }]
+
+    orchestrator = PipelineOrchestrator(
+        db_manager=db_manager,
+        motion_detector=mock_md,
+        object_tracker=mock_ot,
+    )
+    mock_reader = MagicMock()
+    mock_reader.save_diagnostic_clip.return_value = os.path.join(temp_dir, "nm.mp4")
+    orchestrator.reader = mock_reader
+
+    # Left half bright (200), right half dark (20) -> roi_luminance << full_luminance
+    frame = np.full((100, 100, 3), 200, dtype=np.uint8)
+    frame[:, 50:, :] = 20
+    orchestrator.process_single_frame(frame)
+    time.sleep(0.15)
+
+    assert orchestrator.last_luminance > 100.0
+    assert orchestrator.last_roi_luminance < 30.0
+    assert orchestrator.near_miss_count == 1
+    assert mock_reader.save_diagnostic_clip.called is True
+    json_files = [f for f in os.listdir(temp_dir) if f.endswith(".json")]
+    assert len(json_files) == 1
+
+
+def test_pipeline_preroll_replay_on_wake(db_manager, monkeypatch):
+    """IDLE -> ACTIVE replays downsampled buffered frames before current frame and logs emitted events."""
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "motion_preroll_seconds", 1.5)
+    monkeypatch.setattr(CONFIG, "low_light_enhancement", False)
+
+    mock_md = MagicMock(spec=MotionDetector)
+    mock_md.detect.return_value = True
+
+    mock_ot = MagicMock(spec=ObjectTracker)
+    mock_ot.session_id = "preroll-sess"
+    mock_ot.track_histories = {}
+    mock_ot.latest_near_misses = []
+
+    replay_event = CrossingEvent(
+        event_type="ENTER",
+        tracker_id=42,
+        confidence=0.81,
+        snapshot_path=None,
+        reason="dual_zone_cross",
+    )
+    # First replayed frame emits an event, remaining calls return []
+    seen_intensities = []
+
+    def track_side_effect(fr):
+        seen_intensities.append(int(fr[0, 0, 0]))
+        return [replay_event] if len(seen_intensities) == 2 else []
+
+    mock_ot.process_frame.side_effect = track_side_effect
+
+    orchestrator = PipelineOrchestrator(
+        db_manager=db_manager,
+        motion_detector=mock_md,
+        object_tracker=mock_ot,
+        fps_limit=10,
+    )
+
+    mock_reader = MagicMock()
+    # Simulate 20 FPS buffer (0.05s spacing) -> downsampled to ~10 FPS, excluding final frame
+    base_t = 1000.0
+    mock_reader.get_buffered_frames.return_value = [
+        (base_t + i * 0.05, np.full((20, 20, 3), i * 10, dtype=np.uint8))
+        for i in range(6)
+    ]
+    orchestrator.reader = mock_reader
+
+    curr_frame = np.full((20, 20, 3), 255, dtype=np.uint8)
+    events = orchestrator.process_single_frame(curr_frame)
+
+    assert orchestrator.state == "ACTIVE"
+    assert mock_reader.get_buffered_frames.called is True
+    # Frames 0, 2, 4 (downsampled from 0..4, excluding frame 5) + current frame (255)
+    assert seen_intensities == [0, 20, 40, 255]
+    assert len(events) == 1
+    assert events[0].event_type == "ENTER"
+    assert db_manager.get_current_state().current_occupancy == 1
