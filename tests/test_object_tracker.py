@@ -894,6 +894,8 @@ def test_near_miss_recorded_for_unmatched_track(temp_dir):
         assert len(collected) == 1
         assert collected[0]["tracker_id"] == 77
         assert collected[0]["frames_seen"] == 4
+        assert collected[0]["frame_width"] == 100
+        assert collected[0]["frame_height"] == 100
 
 
 def test_bipartite_stitching_preserves_two_people_identities(temp_dir):

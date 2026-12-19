@@ -990,6 +990,8 @@ with_reid: false
                     "first_point": meta.get("first_point", last_pt),
                     "last_point": last_pt,
                     "trajectory": [[float(p[0]), float(p[1])] for p in hist],
+                    "frame_width": int(w),
+                    "frame_height": int(h),
                 })
 
             logger.debug(

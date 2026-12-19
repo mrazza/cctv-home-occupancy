@@ -1,4 +1,8 @@
 import os
+import glob
+import json
+import logging
+import subprocess
 import cv2
 import numpy as np
 from dataclasses import asdict
@@ -24,6 +28,7 @@ app = FastAPI(
     description="API to query real-time occupancy and enter/exit events from local CCTV feed.",
     version="0.1.0"
 )
+logger = logging.getLogger(__name__)
 
 # Initialize Database Manager
 db_manager = DatabaseManager(CONFIG.db_path)
@@ -50,6 +55,49 @@ def _safe_resolve_path(base_dir: str, filename: str) -> str:
     return target_real
 
 
+def _serve_web_video(filepath: str, base_dir: str) -> FileResponse:
+    """
+    Serves a video file with on-demand atomic H.264 transcoding cached under
+    `<base_dir>/.web_cache` (falling back to `/tmp/cctv_clips_cache`) for browser playback.
+    """
+    cache_dir = os.path.join(base_dir, ".web_cache")
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+    except Exception:
+        cache_dir = "/tmp/cctv_clips_cache"
+        os.makedirs(cache_dir, exist_ok=True)
+
+    clip_base = os.path.splitext(os.path.basename(filepath))[0]
+    web_filepath = os.path.join(cache_dir, f"{clip_base}_h264.mp4")
+
+    if not os.path.exists(web_filepath):
+        tmp_filepath = f"{web_filepath}.{os.getpid()}.tmp.mp4"
+        cmd = [
+            "ffmpeg", "-y", "-i", filepath,
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            tmp_filepath
+        ]
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if res.returncode == 0 and os.path.exists(tmp_filepath):
+                os.replace(tmp_filepath, web_filepath)
+            elif os.path.exists(tmp_filepath):
+                os.remove(tmp_filepath)
+        except Exception:
+            if os.path.exists(tmp_filepath):
+                try:
+                    os.remove(tmp_filepath)
+                except OSError:
+                    pass
+
+    if os.path.exists(web_filepath):
+        return FileResponse(web_filepath, media_type="video/mp4")
+
+    media_type = "video/x-msvideo" if filepath.lower().endswith(".avi") else "video/mp4"
+    return FileResponse(filepath, media_type=media_type)
+
+
 class StatusResponse(BaseModel):
     is_someone_home: bool = Field(..., description="Whether anyone is currently inside the house")
     current_occupancy: int = Field(..., description="Estimated number of occupants inside")
@@ -63,6 +111,30 @@ class StatusResponse(BaseModel):
     active_tracks: Optional[int] = Field(default=None, description="Number of currently active tracked objects")
     model_name: Optional[str] = Field(default=None, description="Configured YOLO model name")
     near_miss_count: Optional[int] = Field(default=None, description="Count of ROI tracks that expired without emitting an event in this session")
+    state_changed_at: Optional[str] = Field(default=None, description="ISO Timestamp of the last IDLE <-> ACTIVE pipeline state transition")
+    crossing_mode: Optional[str] = Field(default=None, description="Configured crossing engine mode ('dual_zone' or 'doorway_corridor')")
+    tracker_point: Optional[str] = Field(default=None, description="Configured bounding box anchor point ('bottom_center', 'upper_torso', or 'centroid')")
+    trigger_mode: Optional[str] = Field(default=None, description="Configured stream trigger mode ('continuous' or 'event')")
+
+
+class NearMissItem(BaseModel):
+    tracker_id: Optional[int] = None
+    frames_seen: Optional[int] = None
+    origin_zone: Optional[int] = None
+    last_side: Optional[int] = None
+    max_conf: Optional[float] = None
+    first_point: Optional[List[float]] = None
+    last_point: Optional[List[float]] = None
+    trajectory: Optional[List[List[float]]] = None
+    frame_width: Optional[int] = None
+    frame_height: Optional[int] = None
+    luminance: Optional[float] = None
+    roi_luminance: Optional[float] = None
+    blur_metric: Optional[float] = None
+    timestamp: Optional[str] = None
+    clip_path: Optional[str] = None
+    clip_filename: Optional[str] = None
+    meta_filename: str
 
 
 class EventLogItem(BaseModel):
@@ -99,6 +171,7 @@ def get_status():
         eff_fps = None
         active_tracks = None
         near_miss_count = None
+        state_changed_at = None
         if orchestrator is not None:
             cand = getattr(orchestrator, "last_luminance", None)
             full_lum = float(cand) if isinstance(cand, (int, float)) else None
@@ -108,6 +181,8 @@ def get_status():
             eff_fps = float(cand) if isinstance(cand, (int, float)) else None
             cand = getattr(orchestrator, "near_miss_count", None)
             near_miss_count = int(cand) if isinstance(cand, (int, float)) and not isinstance(cand, bool) else None
+            cand = getattr(orchestrator, "state_changed_at", None)
+            state_changed_at = cand if isinstance(cand, str) else None
             histories = getattr(getattr(orchestrator, "object_tracker", None), "track_histories", None)
             active_tracks = len(histories) if isinstance(histories, dict) else None
         
@@ -124,6 +199,10 @@ def get_status():
             active_tracks=active_tracks,
             model_name=CONFIG.model_name,
             near_miss_count=near_miss_count,
+            state_changed_at=state_changed_at,
+            crossing_mode=CONFIG.crossing_mode,
+            tracker_point=CONFIG.tracker_point,
+            trigger_mode=CONFIG.trigger_mode,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
@@ -175,9 +254,6 @@ def get_clip(filename: str):
     Supports prefix matching to resolve microsecond drift and on-demand
     H.264 web transcoding for HTML5 video element compatibility.
     """
-    import glob
-    import subprocess
-
     # 1. Resolve file path securely (exact or prefix match to resolve microsecond drift)
     filepath = _safe_resolve_path(CONFIG.diagnostic_clip_dir, filename)
     if not os.path.exists(filepath):
@@ -187,44 +263,60 @@ def get_clip(filename: str):
         prefix = base.rsplit("_", 1)[0]
         matches = glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(prefix)}*{glob.escape(ext)}"))
         if not matches:
-            parts = base.split("_")
-            if len(parts) >= 3:
-                alt_prefix = f"{parts[0]}_{parts[1]}_{parts[2]}"
+            rparts = base.rsplit("_", 2)
+            if len(rparts) == 3:
+                # Keeps event_type (including underscored types like 'porch_visit'), tracker ID, and YYYYMMDD date
+                alt_prefix = rparts[0]
                 matches = glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(alt_prefix)}*{glob.escape(ext)}"))
         if matches:
             filepath = matches[0]
         else:
             raise HTTPException(status_code=404, detail="Clip not found")
 
-    # 2. Check or create web-compatible H.264 cache
-    cache_dir = os.path.join(CONFIG.diagnostic_clip_dir, ".web_cache")
-    try:
-        os.makedirs(cache_dir, exist_ok=True)
-    except Exception:
-        cache_dir = "/tmp/cctv_clips_cache"
-        os.makedirs(cache_dir, exist_ok=True)
+    # 2. Serve via shared H.264 web cache helper
+    return _serve_web_video(filepath, CONFIG.diagnostic_clip_dir)
 
-    clip_base = os.path.splitext(os.path.basename(filepath))[0]
-    web_filepath = os.path.join(cache_dir, f"{clip_base}_h264.mp4")
 
-    if not os.path.exists(web_filepath):
-        cmd = [
-            "ffmpeg", "-y", "-i", filepath,
-            "-c:v", "libx264", "-preset", "ultrafast",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            web_filepath
-        ]
+@app.get("/near_misses", response_model=List[NearMissItem], tags=["Diagnostics"])
+def get_near_misses(limit: int = Query(default=20, ge=1, le=100)):
+    """Lists recorded near-miss diagnostic metadata items sorted newest-first."""
+    nm_dir = CONFIG.near_miss_clip_dir
+    if not os.path.isdir(nm_dir):
+        return []
+
+    items: List[NearMissItem] = []
+    for meta_path in glob.glob(os.path.join(nm_dir, "*.json")):
+        meta_filename = os.path.basename(meta_path)
         try:
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if res.returncode == 0 and os.path.exists(web_filepath):
-                return FileResponse(web_filepath, media_type="video/mp4")
-        except Exception:
-            pass
+            with open(meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                logger.warning(f"Skipping non-object near-miss metadata file: {meta_filename}")
+                continue
+            clip_path = data.get("clip_path")
+            clip_filename = os.path.basename(clip_path) if isinstance(clip_path, str) and clip_path else None
+            data["clip_filename"] = clip_filename
+            data["meta_filename"] = meta_filename
+            items.append(NearMissItem(**data))
+        except Exception as exc:
+            logger.warning(f"Skipping malformed near-miss metadata file {meta_filename}: {exc}")
 
-    if os.path.exists(web_filepath):
-        return FileResponse(web_filepath, media_type="video/mp4")
+    items.sort(key=lambda item: (item.timestamp or "", item.meta_filename), reverse=True)
+    return items[:limit]
 
-    return FileResponse(filepath, media_type="video/mp4")
+
+@app.get("/near_miss/{filename}", tags=["Diagnostics"])
+def get_near_miss_file(filename: str):
+    """Serves a near-miss diagnostic JSON metadata file or web-transcoded video clip."""
+    filepath = _safe_resolve_path(CONFIG.near_miss_clip_dir, filename)
+    ext = os.path.splitext(filename)[1].lower()
+    if filename.startswith(".") or ext not in {".json", ".mp4", ".avi"}:
+        raise HTTPException(status_code=400, detail="Unsupported near-miss file type")
+    if not os.path.exists(filepath):
+        raise HTTPException(status_code=404, detail="Near-miss file not found")
+    if ext == ".json":
+        return FileResponse(filepath, media_type="application/json")
+    return _serve_web_video(filepath, CONFIG.near_miss_clip_dir)
 
 
 @app.get("/frame", tags=["Stream"])

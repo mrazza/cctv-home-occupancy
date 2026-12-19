@@ -483,3 +483,108 @@ def test_api_status_includes_diagnostics():
     assert data["active_tracks"] == 1
     assert data["near_miss_count"] == 3
     assert data["model_name"] is not None
+    assert data["state_changed_at"] is None  # MagicMock ignored safely
+    assert data["crossing_mode"] is not None
+    assert data["tracker_point"] is not None
+    assert data["trigger_mode"] is not None
+
+    mock_orch.state_changed_at = "2026-12-19T18:45:00.123456"
+    resp2 = client.get("/status")
+    assert resp2.status_code == 200
+    assert resp2.json()["state_changed_at"] == "2026-12-19T18:45:00.123456"
+
+
+def test_get_clip_porch_visit_date_scoped_prefix(tmp_path, monkeypatch):
+    from src.config import CONFIG
+
+    clip_dir = tmp_path / "clips"
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    # Two clips with same event_type and tracker ID on different dates
+    old_clip = clip_dir / "porch_visit_id123_20261218_100000_111111.mp4"
+    target_clip = clip_dir / "porch_visit_id123_20261219_180000_222222.mp4"
+    old_clip.write_bytes(b"old clip")
+    target_clip.write_bytes(b"target clip")
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", str(clip_dir))
+
+    # Requesting with drifted time on 20261219 must match target_clip, not old_clip
+    resp = client.get("/clip/porch_visit_id123_20261219_180005_999999.mp4")
+    assert resp.status_code == 200
+    assert resp.content == b"target clip"
+
+
+def test_get_near_misses_missing_dir_and_listing(tmp_path, monkeypatch):
+    import json
+    from src.config import CONFIG
+
+    # Missing directory -> clean []
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", str(tmp_path / "does_not_exist"))
+    resp_empty = client.get("/near_misses")
+    assert resp_empty.status_code == 200
+    assert resp_empty.json() == []
+
+    nm_dir = tmp_path / "near_miss"
+    nm_dir.mkdir(parents=True, exist_ok=True)
+    (nm_dir / "near_miss_id1_20261219_100000_000001.json").write_text(json.dumps({
+        "tracker_id": 1,
+        "frames_seen": 10,
+        "timestamp": "20261219_100000_000001",
+        "clip_path": "diagnostics/near_miss/near_miss_id1_20261219_100000_000001.mp4",
+        "frame_width": 852,
+        "frame_height": 480,
+    }))
+    (nm_dir / "near_miss_id2_20261219_120000_000002.json").write_text(json.dumps({
+        "tracker_id": 2,
+        "frames_seen": 15,
+        "timestamp": "20261219_120000_000002",
+        "clip_path": "diagnostics/near_miss/near_miss_id2_20261219_120000_000002.mp4",
+        "frame_width": 852,
+        "frame_height": 480,
+    }))
+    (nm_dir / "corrupt.json").write_text("{not valid json")
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", str(nm_dir))
+
+    resp = client.get("/near_misses")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 2
+    assert data[0]["tracker_id"] == 2
+    assert data[0]["clip_filename"] == "near_miss_id2_20261219_120000_000002.mp4"
+    assert data[0]["meta_filename"] == "near_miss_id2_20261219_120000_000002.json"
+    assert data[0]["frame_width"] == 852
+    assert data[0]["frame_height"] == 480
+    assert data[1]["tracker_id"] == 1
+
+    resp_lim = client.get("/near_misses?limit=1")
+    assert resp_lim.status_code == 200
+    assert len(resp_lim.json()) == 1
+    assert resp_lim.json()[0]["tracker_id"] == 2
+
+
+def test_get_near_miss_file_security_and_serving(tmp_path, monkeypatch):
+    from src.config import CONFIG
+
+    nm_dir = tmp_path / "near_miss"
+    nm_dir.mkdir(parents=True, exist_ok=True)
+    meta_file = nm_dir / "nm_id5.json"
+    meta_file.write_text('{"tracker_id": 5}')
+    clip_file = nm_dir / "nm_id5.mp4"
+    clip_file.write_bytes(b"fake nm mp4")
+    bad_file = nm_dir / "nm_id5.txt"
+    bad_file.write_text("nope")
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", str(nm_dir))
+
+    assert client.get("/near_miss/..%2Fsecret.json").status_code in (400, 404)
+    assert client.get("/near_miss/..secret.json").status_code == 400
+    assert client.get("/near_miss/.hidden.json").status_code == 400
+    assert client.get("/near_miss/nm_id5.txt").status_code == 400
+    assert client.get("/near_miss/missing.json").status_code == 404
+
+    resp_json = client.get("/near_miss/nm_id5.json")
+    assert resp_json.status_code == 200
+    assert resp_json.headers["content-type"].startswith("application/json")
+    assert resp_json.json() == {"tracker_id": 5}
+
+    resp_mp4 = client.get("/near_miss/nm_id5.mp4")
+    assert resp_mp4.status_code == 200
+    assert resp_mp4.headers["content-type"] == "video/mp4"
+    assert resp_mp4.content == b"fake nm mp4"
