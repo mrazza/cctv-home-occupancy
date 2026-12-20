@@ -1276,3 +1276,92 @@ def test_signal_stream_shutdown_exits_sse_and_mjpeg_immediately():
             api.reset_stream_shutdown()
 
     asyncio.run(_run())
+
+
+def test_static_files_protected_and_immutable_headers(monkeypatch, tmp_path):
+    """Mounted /snapshots enforces auth when api_auth_all_routes=True and sets immutable Cache-Control."""
+    import src.api as api
+    from src.config import CONFIG
+
+    snap_file = os.path.join(CONFIG.snapshot_dir, "pr11_auth_test.jpg")
+    with open(snap_file, "wb") as f:
+        f.write(b"jpgbytes")
+    try:
+        monkeypatch.setattr(CONFIG, "api_token", "static-secret")
+        monkeypatch.setattr(CONFIG, "api_auth_all_routes", True)
+
+        assert client.get("/snapshots/pr11_auth_test.jpg").status_code == 401
+        r_ok = client.get(
+            "/snapshots/pr11_auth_test.jpg",
+            headers={"Authorization": "Bearer static-secret"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.headers["cache-control"] == "public, max-age=86400, immutable"
+
+        r_key = client.get(
+            "/snapshots/pr11_auth_test.jpg",
+            headers={"X-API-Key": "static-secret"},
+        )
+        assert r_key.status_code == 200
+    finally:
+        if os.path.exists(snap_file):
+            os.remove(snap_file)
+
+
+def test_reset_normalizes_true_zero_and_events_no_date_fallback(db_manager, tmp_path, monkeypatch):
+    """POST /reset normalizes (True, 0) -> (True, 1); GET /events does not backfill unrelated same-day clips."""
+    from src.config import CONFIG
+
+    r = client.post("/reset", json={"is_someone_home": True, "current_occupancy": 0})
+    assert r.status_code == 200
+    occ_status = r.json()["occupancy_status"]
+    assert occ_status["is_someone_home"] is True
+    assert occ_status["current_occupancy"] == 1
+
+    clip_dir = tmp_path / "clips_nodate"
+    clip_dir.mkdir()
+    (clip_dir / "leave_id1417_20261219_220000_000000.mp4").write_bytes(b"unrelated")
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", str(clip_dir))
+
+    eid = db_manager.log_event(
+        "LEAVE",
+        tracker_id=1417,
+        snapshot_path="snapshots/leave_id1417_20261219_080000_000000.jpg",
+    )
+    resp = client.get("/events?limit=10")
+    assert resp.status_code == 200
+    by_id = {ev["id"]: ev for ev in resp.json()}
+    assert by_id[eid]["has_clip"] is False
+    assert by_id[eid]["clip_path"] is None
+    assert db_manager.get_event_by_id(eid).clip_path is None
+
+
+def test_sse_emits_keepalive_independently_of_heartbeat(monkeypatch):
+    """SSE emits : keepalive comments even when SSE_HEARTBEAT_SECONDS < SSE_KEEPALIVE_SECONDS."""
+    import asyncio
+    import src.api as api
+    from src.events_bus import event_broadcaster
+
+    event_broadcaster.clear()
+    api.reset_stream_shutdown()
+    monkeypatch.setattr(api, "SSE_HEARTBEAT_SECONDS", 0.04)
+    monkeypatch.setattr(api, "SSE_KEEPALIVE_SECONDS", 0.07)
+
+    class _FakeRequest:
+        async def is_disconnected(self):
+            return False
+
+    async def _run():
+        resp = await api.stream_events(_FakeRequest())
+        chunks = []
+        try:
+            for _ in range(5):
+                chunks.append(await asyncio.wait_for(resp.body_iterator.__anext__(), timeout=0.5))
+                if any(c.startswith(": keepalive") for c in chunks):
+                    break
+        finally:
+            await resp.body_iterator.aclose()
+        assert any(c.startswith("event: status") for c in chunks)
+        assert any(c.startswith(": keepalive") for c in chunks)
+
+    asyncio.run(_run())

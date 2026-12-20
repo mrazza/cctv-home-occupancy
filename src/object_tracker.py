@@ -593,19 +593,20 @@ with_reid: false
         return progress >= min_progress_px and near_edge and moving_inward
 
     @staticmethod
-    def _append_meta_trajectory(meta: Dict[str, Any], pt: Tuple[float, float], max_points: int = 50) -> None:
+    def _resample_trajectory(traj: List[List[float]], max_points: int = 50) -> List[List[float]]:
+        """Uniformly resamples a trajectory down to max_points while preserving exact start and end."""
+        n = len(traj)
+        if n <= max_points or max_points < 2:
+            return [[float(p[0]), float(p[1])] for p in traj]
+        indices = [round(i * (n - 1) / (max_points - 1)) for i in range(max_points)]
+        return [[float(traj[idx][0]), float(traj[idx][1])] for idx in indices]
+
+    @classmethod
+    def _append_meta_trajectory(cls, meta: Dict[str, Any], pt: Tuple[float, float], max_raw_points: int = 1000) -> None:
         traj = meta.setdefault("trajectory", [])
         traj.append([float(pt[0]), float(pt[1])])
-        if len(traj) > max_points:
-            # Preserve first point and most recent point while decimating older interior points
-            head = traj[0]
-            tail = traj[-1]
-            interior = traj[1:-1]
-            step = max(1, len(interior) // (max_points - 2))
-            reduced = interior[::step]
-            if len(reduced) > max_points - 2:
-                reduced = reduced[-(max_points - 2):]
-            meta["trajectory"] = [head, *reduced, tail]
+        if len(traj) > max_raw_points:
+            meta["trajectory"] = cls._resample_trajectory(traj, max_points=max_raw_points // 2)
 
     def _build_event_trajectory_fields(
         self,
@@ -617,7 +618,7 @@ with_reid: false
         meta = self.track_meta.get(tid, {})
         raw_traj = meta.get("trajectory")
         if isinstance(raw_traj, list) and raw_traj:
-            traj = [[float(p[0]), float(p[1])] for p in raw_traj]
+            traj = self._resample_trajectory(raw_traj, max_points=50)
         else:
             hist = self.track_histories.get(tid, [])
             traj = [[float(p[0]), float(p[1])] for p in hist]
@@ -625,6 +626,7 @@ with_reid: false
                 fp_list = [float(fallback_point[0]), float(fallback_point[1])]
                 if not traj or traj[-1] != fp_list:
                     traj.append(fp_list)
+            traj = self._resample_trajectory(traj, max_points=50)
         first_pt = meta.get("first_point")
         first_list = [float(first_pt[0]), float(first_pt[1])] if first_pt is not None else (list(traj[0]) if traj else None)
         last_list = list(traj[-1]) if traj else (
@@ -1101,7 +1103,7 @@ with_reid: false
                 zone_hist = list(self.track_zone_history.get(tid, []))
                 raw_traj = meta.get("trajectory")
                 traj_out = (
-                    [[float(p[0]), float(p[1])] for p in raw_traj]
+                    self._resample_trajectory(raw_traj, max_points=50)
                     if isinstance(raw_traj, list) and raw_traj
                     else [[float(p[0]), float(p[1])] for p in hist]
                 )

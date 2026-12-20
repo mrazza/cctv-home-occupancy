@@ -1182,3 +1182,34 @@ def test_pipeline_publishes_sse_events(db_manager):
             event_broadcaster.unsubscribe(q)
 
     asyncio.run(_run())
+
+
+def test_pipeline_near_miss_captures_thumbnail_before_encoding(db_manager, monkeypatch, temp_dir):
+    """_save_near_miss_thread captures the middle buffered frame BEFORE calling save_diagnostic_clip."""
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", temp_dir)
+    call_order = []
+
+    mock_reader = MagicMock()
+
+    def fake_get_buffered(duration_sec=None):
+        call_order.append("get_buffered_frames")
+        return [
+            (1.0, np.full((30, 40, 3), 10, dtype=np.uint8)),
+            (2.0, np.full((30, 40, 3), 120, dtype=np.uint8)),
+            (3.0, np.full((30, 40, 3), 240, dtype=np.uint8)),
+        ]
+
+    def fake_save_clip(**kwargs):
+        call_order.append("save_diagnostic_clip")
+        return os.path.join(temp_dir, "nm_order.mp4")
+
+    mock_reader.get_buffered_frames.side_effect = fake_get_buffered
+    mock_reader.save_diagnostic_clip.side_effect = fake_save_clip
+
+    orch = PipelineOrchestrator(db_manager=db_manager, motion_detector=MagicMock(spec=MotionDetector), object_tracker=MagicMock(spec=ObjectTracker))
+    orch.reader = mock_reader
+    orch._save_near_miss_thread({"tracker_id": 9, "frames_seen": 10})
+
+    assert call_order == ["get_buffered_frames", "save_diagnostic_clip"]

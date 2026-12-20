@@ -1179,3 +1179,35 @@ def test_near_miss_rejection_reasons(temp_dir):
             tracker.process_frame(frame)
             collected.extend(tracker.latest_near_misses)
         assert collected[0]["rejection_reason"] == "too_few_frames"
+
+
+def test_trajectory_uniform_decimation_over_long_track(temp_dir):
+    """Long tracks (200 frames) are uniformly resampled to 50 points preserving start, midpoint, and end."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.9, 0.0), (0.9, 1.0)],
+            snapshot_dir=temp_dir,
+            crossing_mode="dual_zone",
+            dead_zone_width=0.02,
+            tracker_point="centroid",
+        )
+        frame = np.zeros((100, 1000, 3), dtype=np.uint8)
+        for i in range(199):
+            cx = 10 + i * 4  # 10 .. 802 (side +1)
+            mock_yolo.return_value.track.return_value = [
+                MockResult(boxes=MockBoxes([[cx - 5, 30, cx + 5, 70]], [55], [0.9]))
+            ]
+            assert tracker.process_frame(frame) == []
+
+        # Frame 200 crosses to x=960 (side -1 -> LEAVE)
+        mock_yolo.return_value.track.return_value = [
+            MockResult(boxes=MockBoxes([[955, 30, 965, 70]], [55], [0.9]))
+        ]
+        events = tracker.process_frame(frame)
+        assert len(events) == 1
+        traj = events[0].trajectory
+        assert len(traj) == 50
+        assert traj[0] == [10.0, 50.0]
+        assert traj[-1] == [960.0, 50.0]
+        # Uniform sampling keeps midpoint near the middle (~408), not bunched at the end (~850)
+        assert 350.0 <= traj[25][0] <= 470.0
