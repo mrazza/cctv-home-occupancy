@@ -735,6 +735,50 @@ with_reid: false
                 events.append(ev)
         return events
 
+    def get_moving_active_track_count(
+        self,
+        max_stale_frames: int = 5,
+        min_origin_displacement_px: float = 12.0,
+        stationary_grace_frames: int = 30,
+        max_immobile_frames: int = 150,
+    ) -> int:
+        """
+        Counts active tracks that represent genuine recent movement (or a pending doorway ENTER),
+        excluding stale tracks lingering in track_buffer and stationary background false positives.
+        """
+        count = 0
+        for tid in self.track_histories:
+            meta = self.track_meta.get(tid, {})
+            if meta.get("pending_enter"):
+                count += 1
+                continue
+            last_seen = self.track_last_seen.get(tid, 0)
+            if (self.frame_count - last_seen) > max_stale_frames:
+                continue
+            frames_seen = meta.get("frames_seen", 0)
+            max_disp = float(meta.get("max_displacement", 0.0))
+            if frames_seen >= stationary_grace_frames and max_disp < min_origin_displacement_px:
+                continue
+            last_move = meta.get("last_move_frame", self.frame_count)
+            if (self.frame_count - last_move) >= max_immobile_frames:
+                continue
+            count += 1
+        return count
+
+    def has_moving_active_tracks(
+        self,
+        max_stale_frames: int = 5,
+        min_origin_displacement_px: float = 12.0,
+        stationary_grace_frames: int = 30,
+        max_immobile_frames: int = 150,
+    ) -> bool:
+        return self.get_moving_active_track_count(
+            max_stale_frames=max_stale_frames,
+            min_origin_displacement_px=min_origin_displacement_px,
+            stationary_grace_frames=stationary_grace_frames,
+            max_immobile_frames=max_immobile_frames,
+        ) > 0
+
     def process_frame(self, frame: np.ndarray) -> List[CrossingEvent]:
         """
         Runs object tracking on the frame using Dual-Zone or Doorway Corridor state machine,
@@ -861,6 +905,9 @@ with_reid: false
                     meta["trajectory"] = list(meta.get("trajectory", []))
                     meta.setdefault("cooldown_suppressed", False)
                     meta.setdefault("too_few_frames_suppressed", False)
+                    meta.setdefault("max_displacement", 0.0)
+                    meta.setdefault("motion_ref_point", curr_point)
+                    meta.setdefault("last_move_frame", self.frame_count)
                     self.track_meta[tracker_id] = meta
                     if old_snap is not None:
                         self.track_best_snapshots[tracker_id] = old_snap
@@ -891,6 +938,9 @@ with_reid: false
                         "trajectory": [],
                         "cooldown_suppressed": False,
                         "too_few_frames_suppressed": False,
+                        "max_displacement": 0.0,
+                        "motion_ref_point": curr_point,
+                        "last_move_frame": self.frame_count,
                     }
                     side_label = {1: "INSIDE (+1)", -1: "OUTSIDE (-1)", 0: "THRESHOLD (0)"}.get(init_side, str(init_side))
                     logger.debug(
@@ -903,6 +953,12 @@ with_reid: false
             meta["last_signed_dist"] = signed_dist
             meta["max_signed_dist"] = max(meta.get("max_signed_dist", signed_dist), signed_dist)
             meta["max_conf"] = max(meta.get("max_conf", 0.0), conf)
+            dist_from_origin = math.dist(curr_point, meta.get("first_point", curr_point))
+            meta["max_displacement"] = max(float(meta.get("max_displacement", 0.0)), dist_from_origin)
+            dist_from_ref = math.dist(curr_point, meta.get("motion_ref_point", curr_point))
+            if dist_from_ref >= 8.0:
+                meta["motion_ref_point"] = curr_point
+                meta["last_move_frame"] = self.frame_count
             self._append_meta_trajectory(meta, curr_point)
             self._update_best_snapshot(tracker_id, conf, frame, bbox_int)
 

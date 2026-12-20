@@ -322,6 +322,9 @@ class StatusResponse(BaseModel):
     roi_luminance: Optional[float] = Field(default=None, description="Latest doorway/ROI average luminance (0-255)")
     effective_fps: Optional[float] = Field(default=None, description="Latest smoothed pipeline processing FPS")
     active_tracks: Optional[int] = Field(default=None, description="Number of currently active tracked objects")
+    moving_active_tracks: Optional[int] = Field(default=None, description="Number of currently moving active tracks (excludes stale buffer ghosts and stationary false positives)")
+    last_motion_detected: Optional[bool] = Field(default=None, description="Whether fast-stage motion was detected on the latest processed frame")
+    cooldown_counter: Optional[int] = Field(default=None, description="Remaining ACTIVE-to-IDLE cooldown frames")
     model_name: Optional[str] = Field(default=None, description="Configured YOLO model name")
     near_miss_count: Optional[int] = Field(default=None, description="Count of ROI tracks that expired without emitting an event in this session")
     state_changed_at: Optional[str] = Field(default=None, description="ISO Timestamp of the last IDLE <-> ACTIVE pipeline state transition")
@@ -407,6 +410,9 @@ def _build_status_response() -> StatusResponse:
     roi_lum = None
     eff_fps = None
     active_tracks = None
+    moving_active_tracks = None
+    last_motion_detected = None
+    cooldown_counter = None
     near_miss_count = None
     state_changed_at = None
     if orchestrator is not None:
@@ -420,6 +426,15 @@ def _build_status_response() -> StatusResponse:
         near_miss_count = int(cand) if isinstance(cand, (int, float)) and not isinstance(cand, bool) else None
         cand = getattr(orchestrator, "state_changed_at", None)
         state_changed_at = cand if isinstance(cand, str) else None
+        cand = getattr(orchestrator, "last_motion_detected", None)
+        last_motion_detected = cand if isinstance(cand, bool) else None
+        cand = getattr(orchestrator, "cooldown_counter", None)
+        cooldown_counter = int(cand) if isinstance(cand, int) and not isinstance(cand, bool) else None
+        moving_fn = getattr(orchestrator, "_get_moving_active_track_count", None)
+        if callable(moving_fn):
+            cand = moving_fn()
+            if isinstance(cand, int) and not isinstance(cand, bool):
+                moving_active_tracks = cand
         histories = getattr(getattr(orchestrator, "object_tracker", None), "track_histories", None)
         active_tracks = len(histories) if isinstance(histories, dict) else None
 
@@ -434,6 +449,9 @@ def _build_status_response() -> StatusResponse:
         roi_luminance=roi_lum,
         effective_fps=eff_fps,
         active_tracks=active_tracks,
+        moving_active_tracks=moving_active_tracks,
+        last_motion_detected=last_motion_detected,
+        cooldown_counter=cooldown_counter,
         model_name=CONFIG.model_name,
         near_miss_count=near_miss_count,
         state_changed_at=state_changed_at,

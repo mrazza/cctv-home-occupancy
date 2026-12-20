@@ -139,6 +139,7 @@ class PipelineOrchestrator:
         self._last_near_miss_time: float = 0.0
         self._cumulative_reconnects: int = 0
         self._cumulative_dropped_frames: int = 0
+        self.last_motion_detected: bool = False
         
         # On-Demand event-driven settings
         self.active_until = 0.0
@@ -173,6 +174,22 @@ class PipelineOrchestrator:
         if isinstance(df, (int, float)) and not isinstance(df, bool):
             self._cumulative_dropped_frames += int(df)
 
+    def _get_moving_active_track_count(self) -> Optional[int]:
+        tracker = getattr(self, "object_tracker", None)
+        if tracker is None:
+            return None
+        fn = getattr(tracker, "get_moving_active_track_count", None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, int) and not isinstance(res, bool):
+                return res
+        histories = getattr(tracker, "track_histories", None)
+        return len(histories) if isinstance(histories, dict) else None
+
+    def _has_moving_active_tracks(self) -> bool:
+        count = self._get_moving_active_track_count()
+        return bool(count and count > 0)
+
     def _build_status_payload(self) -> Dict[str, Any]:
         state = self.db.get_current_state()
         histories = getattr(getattr(self, "object_tracker", None), "track_histories", None)
@@ -188,6 +205,9 @@ class PipelineOrchestrator:
             "roi_luminance": float(self.last_roi_luminance) if isinstance(self.last_roi_luminance, (int, float)) else None,
             "effective_fps": float(self.effective_fps) if isinstance(self.effective_fps, (int, float)) else None,
             "active_tracks": active_tracks,
+            "moving_active_tracks": self._get_moving_active_track_count(),
+            "last_motion_detected": bool(self.last_motion_detected),
+            "cooldown_counter": int(self.cooldown_counter),
             "model_name": CONFIG.model_name,
             "near_miss_count": self.near_miss_count,
             "state_changed_at": self.state_changed_at,
@@ -308,6 +328,7 @@ class PipelineOrchestrator:
 
             # Keep motion detection on raw/unenhanced frame unless low_light_enhancement is explicitly enabled
             motion_detected = self.motion_detector.detect(processing_frame)
+            self.last_motion_detected = bool(motion_detected)
             
             events = []
             
@@ -323,19 +344,24 @@ class PipelineOrchestrator:
                 # Run YOLO Tracker
                 events = self.object_tracker.process_frame(processing_frame)
                 
-                # Check if we should remain active
-                has_active_tracks = len(self.object_tracker.track_histories) > 0
+                # Check if we should remain active (ignore stale buffer ghosts and stationary false positives)
+                has_active_tracks = self._has_moving_active_tracks()
                 
                 if motion_detected or has_active_tracks:
                     # Reset cooldown
                     if self.cooldown_counter != self.cooldown_frames:
-                        logger.debug(f"Resetting cooldown counter. (Active tracks: {has_active_tracks})")
+                        logger.debug(f"Resetting cooldown counter. (Moving active tracks: {has_active_tracks})")
                     self.cooldown_counter = self.cooldown_frames
                 else:
                     self.cooldown_counter -= 1
-                    logger.debug(f"No motion or active tracks. Cooldown counter decremented to: {self.cooldown_counter}")
+                    logger.debug(f"No motion or moving active tracks. Cooldown counter decremented to: {self.cooldown_counter}")
                     if self.cooldown_counter <= 0:
-                        logger.info("No motion or active tracks detected within cooldown window. Pipeline reverting to IDLE.")
+                        logger.info("No motion or moving active tracks detected within cooldown window. Pipeline reverting to IDLE.")
+                        flush_fn = getattr(self.object_tracker, "flush_pending_tracks", None)
+                        if callable(flush_fn):
+                            flushed = flush_fn()
+                            if isinstance(flushed, list) and flushed:
+                                events.extend(flushed)
                         self._set_state("IDLE")
                         self.motion_detector.reset() # Reset background to adapt to any slow lighting changes
                         
@@ -575,8 +601,8 @@ class PipelineOrchestrator:
                             self.reader = ThreadedVideoReader(rtsp_url, fps_estimate=self.fps_limit).start()
                     else:
                         is_active = False
-                        # Trigger window expired. Check if YOLO is still actively tracking something
-                        has_active_tracks = len(self.object_tracker.track_histories) > 0
+                        # Trigger window expired. Check if YOLO is still actively tracking something moving
+                        has_active_tracks = self._has_moving_active_tracks()
                         if has_active_tracks:
                             # Keep tracking until they cross or leave
                             with self.lock:

@@ -1213,3 +1213,38 @@ def test_pipeline_near_miss_captures_thumbnail_before_encoding(db_manager, monke
     orch._save_near_miss_thread({"tracker_id": 9, "frames_seen": 10})
 
     assert call_order == ["get_buffered_frames", "save_diagnostic_clip"]
+
+
+def test_pipeline_reverts_idle_on_stationary_tracks(db_manager):
+    """Non-empty track_histories with 0 moving tracks lets cooldown expire back to IDLE and flushes pending tracks."""
+    mock_md = MagicMock(spec=MotionDetector)
+    mock_md.detect.return_value = False
+
+    mock_ot = MagicMock(spec=ObjectTracker)
+    mock_ot.session_id = "stationary-sess"
+    mock_ot.track_histories = {1: [(50.0, 50.0)]}  # stationary background track still present
+    mock_ot.get_moving_active_track_count.return_value = 0
+    mock_ot.process_frame.return_value = []
+    mock_ot.flush_pending_tracks.return_value = []
+    mock_ot.latest_near_misses = []
+
+    orch = PipelineOrchestrator(
+        db_manager=db_manager,
+        motion_detector=mock_md,
+        object_tracker=mock_ot,
+        cooldown_frames=2,
+    )
+    orch.state = "ACTIVE"
+    orch.cooldown_counter = 2
+
+    frame = np.zeros((40, 40, 3), dtype=np.uint8)
+    orch.process_single_frame(frame)
+    assert orch.state == "ACTIVE"
+    assert orch.cooldown_counter == 1
+    assert orch.last_motion_detected is False
+
+    orch.process_single_frame(frame)
+    assert orch.state == "IDLE"
+    assert orch.cooldown_counter == 0
+    assert mock_ot.flush_pending_tracks.called is True
+    assert mock_md.reset.called is True
