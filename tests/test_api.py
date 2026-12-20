@@ -681,3 +681,491 @@ def test_get_clip_allowlist_and_microsecondless_date_scope(tmp_path, monkeypatch
     resp = client.get("/clip/porch_visit_id12_20261219_123456.mp4")
     assert resp.status_code == 200
     assert resp.content == b"target date clip"
+
+
+def test_events_enriched_fields_and_has_clip(db_manager, tmp_path):
+    """GET /events exposes clip_path, has_clip, transitions, reason, trajectory, and X-Total-Count."""
+    existing_clip = tmp_path / "enter_id1.mp4"
+    existing_clip.write_bytes(b"video")
+    missing_clip = str(tmp_path / "gone.mp4")
+
+    db_manager.log_event(
+        "ENTER",
+        tracker_id=1,
+        confidence=0.91,
+        clip_path=str(existing_clip),
+        reason="corridor_cross",
+        frame_width=1280,
+        frame_height=720,
+        first_point=[100.0, 200.0],
+        last_point=[300.0, 400.0],
+        trajectory=[[100.0, 200.0], [200.0, 300.0], [300.0, 400.0]],
+    )
+    db_manager.log_event("LEAVE", tracker_id=1, confidence=0.88, clip_path=missing_clip)
+
+    resp = client.get("/events?limit=10")
+    assert resp.status_code == 200
+    assert resp.headers["x-total-count"] == "2"
+    data = resp.json()
+    assert len(data) == 2
+
+    leave_ev = data[0]
+    assert leave_ev["has_clip"] is False
+    assert leave_ev["clip_path"] is None
+    assert leave_ev["occupancy_before"] == 1
+    assert leave_ev["occupancy_after"] == 0
+
+    enter_ev = data[1]
+    assert enter_ev["has_clip"] is True
+    assert enter_ev["clip_path"] == str(existing_clip)
+    assert enter_ev["occupancy_before"] == 0
+    assert enter_ev["occupancy_after"] == 1
+    assert enter_ev["reason"] == "corridor_cross"
+    assert enter_ev["frame_width"] == 1280
+    assert enter_ev["frame_height"] == 720
+    assert enter_ev["trajectory"] == [[100.0, 200.0], [200.0, 300.0], [300.0, 400.0]]
+
+
+def test_events_filtering_pagination_and_validation(db_manager):
+    """GET /events supports event_type, session_id, since/until, low_light_only, offset, before_id."""
+    e1 = db_manager.log_event("ENTER", tracker_id=1, session_id="sa", luminance=100.0)
+    e2 = db_manager.log_event("PORCH_VISIT", tracker_id=2, session_id="sa", luminance=25.0)
+    e3 = db_manager.log_event("LEAVE", tracker_id=1, session_id="sb", roi_luminance=15.0, luminance=90.0)
+
+    r_types = client.get("/events?event_type=ENTER,PORCH_VISIT")
+    assert r_types.status_code == 200
+    assert r_types.headers["x-total-count"] == "2"
+    assert [e["id"] for e in r_types.json()] == [e2, e1]
+
+    r_sess = client.get("/events?session_id=sb")
+    assert r_sess.status_code == 200
+    assert r_sess.headers["x-total-count"] == "1"
+    assert r_sess.json()[0]["id"] == e3
+
+    r_ll = client.get("/events?low_light_only=true")
+    assert r_ll.status_code == 200
+    assert r_ll.headers["x-total-count"] == "2"
+    assert [e["id"] for e in r_ll.json()] == [e3, e2]
+
+    r_cursor = client.get(f"/events?before_id={e3}&limit=10")
+    assert r_cursor.status_code == 200
+    assert r_cursor.headers["x-total-count"] == "3"
+    assert [e["id"] for e in r_cursor.json()] == [e2, e1]
+
+    r_offset = client.get("/events?limit=1&offset=1")
+    assert r_offset.status_code == 200
+    assert r_offset.headers["x-total-count"] == "3"
+    assert r_offset.json()[0]["id"] == e2
+
+    assert client.get("/events?since=not-a-timestamp").status_code == 422
+    assert client.get("/events?until=not-a-timestamp").status_code == 422
+    assert client.get("/events?limit=200").status_code == 200
+    assert client.get("/events?limit=201").status_code == 422
+
+
+def test_frame_etag_304_and_telemetry_headers():
+    """GET /frame emits ETag + telemetry headers and returns 304 when If-None-Match matches."""
+    import numpy as np
+    from src.pipeline import FrameRegistry, OrchestratorRegistry
+
+    mock_orch = MagicMock()
+    mock_orch.object_tracker.track_histories = {1: [(0, 0)], 2: [(1, 1)]}
+    mock_orch.effective_fps = 8.75
+    mock_orch.last_roi_luminance = 33.4
+    OrchestratorRegistry.set_instance(mock_orch)
+
+    FrameRegistry.set_frame(np.zeros((100, 120, 3), dtype=np.uint8))
+    r1 = client.get("/frame?draw_roi=true")
+    assert r1.status_code == 200
+    assert r1.headers["cache-control"] == "no-store"
+    assert "etag" in r1.headers
+    assert "x-frame-timestamp" in r1.headers
+    assert r1.headers["x-active-tracks"] == "2"
+    assert r1.headers["x-effective-fps"] == "8.75"
+    assert r1.headers["x-roi-luminance"] == "33.40"
+
+    etag = r1.headers["etag"]
+    r304 = client.get("/frame?draw_roi=true", headers={"If-None-Match": etag})
+    assert r304.status_code == 304
+    assert r304.content == b""
+
+    # Different overlay flag invalidates ETag
+    r_diff = client.get("/frame?draw_roi=false", headers={"If-None-Match": etag})
+    assert r_diff.status_code == 200
+
+    # New frame invalidates ETag
+    FrameRegistry.set_frame(np.ones((100, 120, 3), dtype=np.uint8) * 50)
+    r_new = client.get("/frame?draw_roi=true", headers={"If-None-Match": etag})
+    assert r_new.status_code == 200
+    assert r_new.headers["etag"] != etag
+
+
+def test_media_range_requests_and_cache_headers(tmp_path, monkeypatch):
+    """Clip and near-miss video endpoints support HTTP Range 206 and emit Cache-Control headers."""
+    from src.config import CONFIG
+
+    clip_dir = tmp_path / "clips"
+    clip_dir.mkdir()
+    nm_dir = tmp_path / "nm"
+    nm_dir.mkdir()
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir()
+
+    payload = bytes(range(256)) * 16  # 4096 bytes
+    (clip_dir / "range_test.mp4").write_bytes(payload)
+    (nm_dir / "nm_range.mp4").write_bytes(payload)
+    (nm_dir / "nm_range.json").write_text('{"tracker_id": 1}')
+    (snap_dir / "snap.jpg").write_bytes(b"jpegbytes")
+
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", str(clip_dir))
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", str(nm_dir))
+    monkeypatch.setattr(CONFIG, "snapshot_dir", str(snap_dir))
+
+    r_clip = client.get("/clip/range_test.mp4", headers={"Range": "bytes=0-1023"})
+    assert r_clip.status_code == 206
+    assert r_clip.headers["accept-ranges"] == "bytes"
+    assert r_clip.headers["cache-control"] == "public, max-age=86400, immutable"
+    assert len(r_clip.content) == 1024
+    assert r_clip.content == payload[:1024]
+
+    r_nm = client.get("/near_miss/nm_range.mp4", headers={"Range": "bytes=0-1023"})
+    assert r_nm.status_code == 206
+    assert r_nm.headers["cache-control"] == "public, max-age=86400, immutable"
+    assert len(r_nm.content) == 1024
+
+    r_json = client.get("/near_miss/nm_range.json")
+    assert r_json.status_code == 200
+    assert r_json.headers["cache-control"] == "no-cache"
+
+    r_snap = client.get("/snapshot/snap.jpg")
+    assert r_snap.status_code == 200
+    assert r_snap.headers["cache-control"] == "public, max-age=86400, immutable"
+
+    r_status = client.get("/status")
+    assert r_status.status_code == 200
+    assert r_status.headers["cache-control"] == "no-store"
+    assert "daemon_version" in r_status.json()
+    assert "uptime_seconds" in r_status.json()
+
+
+def test_near_miss_pagination_thumbnail_label_and_delete(tmp_path, monkeypatch):
+    """Tests near-miss offset/X-Total-Count, thumbnail serving, labeling, and safe deletion."""
+    import json
+    from src.config import CONFIG
+    from src.pipeline import OrchestratorRegistry
+
+    nm_dir = tmp_path / "near_miss"
+    cache_dir = nm_dir / ".web_cache"
+    cache_dir.mkdir(parents=True)
+
+    for idx in (1, 2):
+        meta = {
+            "tracker_id": idx,
+            "frames_seen": 10 + idx,
+            "timestamp": f"20261219_12000{idx}_000000",
+            "clip_path": str(nm_dir / f"nm_{idx}.mp4"),
+            "thumbnail_filename": f"nm_{idx}.jpg",
+            "rejection_reason": "never_reached_doorway",
+        }
+        (nm_dir / f"nm_{idx}.json").write_text(json.dumps(meta))
+        (nm_dir / f"nm_{idx}.mp4").write_bytes(b"mp4data")
+        (nm_dir / f"nm_{idx}.jpg").write_bytes(b"jpgdata")
+    (cache_dir / "nm_2_h264.mp4").write_bytes(b"cached")
+
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", str(nm_dir))
+    mock_orch = MagicMock()
+    mock_orch.near_miss_count = 2
+    OrchestratorRegistry.set_instance(mock_orch)
+
+    # Pagination + X-Total-Count
+    r_list = client.get("/near_misses?limit=1&offset=1")
+    assert r_list.status_code == 200
+    assert r_list.headers["x-total-count"] == "2"
+    items = r_list.json()
+    assert len(items) == 1
+    assert items[0]["tracker_id"] == 1
+    assert items[0]["rejection_reason"] == "never_reached_doorway"
+    assert items[0]["thumbnail_filename"] == "nm_1.jpg"
+
+    # Thumbnail endpoint + security
+    r_thumb = client.get("/near_miss/thumb/nm_1.jpg")
+    assert r_thumb.status_code == 200
+    assert r_thumb.headers["content-type"] == "image/jpeg"
+    assert r_thumb.headers["cache-control"] == "public, max-age=86400, immutable"
+    assert r_thumb.content == b"jpgdata"
+    assert client.get("/near_miss/thumb/missing.jpg").status_code == 404
+    assert client.get("/near_miss/thumb/nm_1.mp4").status_code == 400
+    assert client.get("/near_miss/thumb/.hidden.jpg").status_code == 400
+    assert client.get("/near_miss/thumb/..%2Fnm_1.jpg").status_code in (400, 404)
+
+    # Labeling
+    r_label = client.post(
+        "/near_misses/nm_2.json/label",
+        json={"label": "true_enter", "notes": "Fast walk-in"},
+    )
+    assert r_label.status_code == 200
+    labeled = r_label.json()
+    assert labeled["label"] == "true_enter"
+    assert labeled["notes"] == "Fast walk-in"
+    assert client.post("/near_misses/nm_2.json/label", json={"label": "bogus"}).status_code == 422
+    assert client.post("/near_misses/..evil.json/label", json={"label": "false_positive"}).status_code == 400
+    assert client.post("/near_misses/missing.json/label", json={"label": "false_positive"}).status_code == 404
+
+    # Delete removes json, mp4, jpg, and cached transcode, and decrements count
+    r_del = client.delete("/near_misses/nm_2.json")
+    assert r_del.status_code == 200
+    assert r_del.json() == {"status": "deleted", "meta_filename": "nm_2.json"}
+    assert not (nm_dir / "nm_2.json").exists()
+    assert not (nm_dir / "nm_2.mp4").exists()
+    assert not (nm_dir / "nm_2.jpg").exists()
+    assert not (cache_dir / "nm_2_h264.mp4").exists()
+    assert mock_orch.near_miss_count == 1
+    assert client.delete("/near_misses/nm_2.json").status_code == 404
+    assert client.delete("/near_misses/..bad.json").status_code == 400
+
+
+def test_stats_endpoint_windows_and_segments(db_manager, tmp_path, monkeypatch):
+    """GET /stats returns counts, segments, hourly buckets, near_miss count, and rejects invalid window."""
+    import json
+    from datetime import datetime, timedelta
+    from src.config import CONFIG
+
+    nm_dir = tmp_path / "nm_stats"
+    nm_dir.mkdir()
+    recent_ts = (datetime.now() - timedelta(hours=1)).strftime("%Y%m%d_%H%M%S_%f")
+    (nm_dir / "nm_recent.json").write_text(json.dumps({"tracker_id": 1, "timestamp": recent_ts}))
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", str(nm_dir))
+
+    db_manager.log_event("ENTER", tracker_id=1, confidence=0.9, luminance=30.0)
+    db_manager.log_event("PORCH_VISIT", tracker_id=2, confidence=0.7, luminance=80.0)
+
+    r = client.get("/stats?window=24h")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["window"] == "24h"
+    assert data["counts"]["enter"] == 1
+    assert data["counts"]["porch_visit"] == 1
+    assert data["counts"]["near_miss"] == 1
+    assert data["occupancy_summary"]["peak_occupancy"] == 1
+    assert data["occupancy_summary"]["low_light_event_count"] == 1
+    assert data["occupancy_summary"]["average_confidence"] == 0.8
+    assert len(data["segments"]) >= 1
+    assert len(data["hourly_buckets"]) == 1
+
+    assert client.get("/stats?window=7d").status_code == 200
+    assert client.get("/stats?window=30d").status_code == 200
+    assert client.get("/stats?window=99d").status_code == 422
+
+
+def test_config_endpoint_geometry_and_redaction(tmp_path, monkeypatch):
+    """GET /config scales geometry to pixel space when frame known and never leaks secrets."""
+    import numpy as np
+    from src.config import CONFIG
+    from src.pipeline import FrameRegistry, OrchestratorRegistry
+
+    monkeypatch.setattr(CONFIG, "rtsp_url", "rtsp://admin:supersecret@10.0.0.5/stream")
+    monkeypatch.setattr(CONFIG, "webhook_urls", ["http://secret-webhook.internal/hook"])
+    monkeypatch.setattr(CONFIG, "api_token", "top-secret-token")
+    monkeypatch.setattr(CONFIG, "api_auth_all_routes", False)
+    monkeypatch.setattr(CONFIG, "detection_roi", [0.1, 0.2, 0.9, 0.8])
+    monkeypatch.setattr(CONFIG, "motion_roi", [(0.0, 0.0), (1.0, 1.0)])
+    monkeypatch.setattr(CONFIG, "snapshot_dir", str(tmp_path / "snaps"))
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", str(tmp_path / "clips"))
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", str(tmp_path / "nm"))
+
+    mock_orch = MagicMock()
+    mock_orch.rtsp_reconnect_count = 2
+    mock_orch.dropped_frames = 5
+    mock_orch.object_tracker._last_frame_shape = None
+    OrchestratorRegistry.set_instance(mock_orch)
+
+    # Without a frame -> normalized coordinate space
+    r_norm = client.get("/config")
+    assert r_norm.status_code == 200
+    norm_data = r_norm.json()
+    assert norm_data["geometry"]["coordinate_space"] == "normalized"
+    assert norm_data["camera_resolution"] is None
+
+    # With a frame -> pixel coordinate space
+    FrameRegistry.set_frame(np.zeros((720, 1280, 3), dtype=np.uint8))
+    r_px = client.get("/config")
+    assert r_px.status_code == 200
+    px_data = r_px.json()
+    assert px_data["geometry"]["coordinate_space"] == "pixel"
+    assert px_data["camera_resolution"] == {"width": 1280, "height": 720}
+    assert px_data["geometry"]["detection_roi"][0] == [128, 144]
+    assert px_data["health"]["rtsp_reconnect_count"] == 2
+    assert px_data["health"]["dropped_frames"] == 5
+
+    raw_text = r_px.text
+    assert "supersecret" not in raw_text
+    assert "rtsp_url" not in raw_text
+    assert "secret-webhook" not in raw_text
+    assert "top-secret-token" not in raw_text
+
+
+def test_reset_reason_normalization_and_adjust_endpoint(db_manager):
+    """POST /reset persists reason & returns occupancy_status; POST /adjust is atomic and clamps at 0."""
+    r_reset = client.post(
+        "/reset",
+        json={"is_someone_home": False, "current_occupancy": 4, "reason": "Manual clear"},
+    )
+    assert r_reset.status_code == 200
+    body = r_reset.json()
+    assert body["occupancy_status"]["is_someone_home"] is False
+    assert body["occupancy_status"]["current_occupancy"] == 0
+    ev = db_manager.get_event_by_id(body["event_id"])
+    assert ev.reason == "Manual clear"
+
+    r_plus = client.post("/adjust", json={"delta": 1, "reason": "Guest arrived"})
+    assert r_plus.status_code == 200
+    assert r_plus.json()["occupancy_status"]["current_occupancy"] == 1
+    assert r_plus.json()["occupancy_status"]["is_someone_home"] is True
+
+    r_minus = client.post("/adjust", json={"delta": -1})
+    assert r_minus.status_code == 200
+    assert r_minus.json()["occupancy_status"]["current_occupancy"] == 0
+    assert r_minus.json()["occupancy_status"]["is_someone_home"] is False
+
+    r_clamp = client.post("/adjust", json={"delta": -1})
+    assert r_clamp.status_code == 200
+    assert r_clamp.json()["occupancy_status"]["current_occupancy"] == 0
+
+    assert client.post("/adjust", json={"delta": 2}).status_code == 422
+
+
+def test_health_endpoint_states():
+    """GET /health returns 200 in API-only/healthy mode and 503 when orchestrator stopped."""
+    from src.pipeline import OrchestratorRegistry
+
+    OrchestratorRegistry.set_instance(None)
+    r_api_only = client.get("/health")
+    assert r_api_only.status_code == 200
+    assert r_api_only.json()["ok"] is True
+    assert r_api_only.json()["camera_connected"] is False
+
+    mock_orch = MagicMock()
+    mock_orch.running = True
+    mock_orch.reader = MagicMock(running=True)
+    OrchestratorRegistry.set_instance(mock_orch)
+    r_ok = client.get("/health")
+    assert r_ok.status_code == 200
+    assert r_ok.json()["camera_connected"] is True
+
+    mock_orch.running = False
+    r_down = client.get("/health")
+    assert r_down.status_code == 503
+    assert r_down.json()["ok"] is False
+
+
+def test_api_token_auth_protection(monkeypatch):
+    """When CCTV_API_TOKEN is set, mutating routes require auth; /health stays open."""
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "api_token", "my-secret-token")
+    monkeypatch.setattr(CONFIG, "api_auth_all_routes", False)
+
+    # /health and reads remain open by default
+    assert client.get("/health").status_code == 200
+    assert client.get("/status").status_code == 200
+
+    # Mutating routes require Bearer or X-API-Key
+    assert client.post("/adjust", json={"delta": 1}).status_code == 401
+    assert client.post("/adjust", json={"delta": 1}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.post("/adjust", json={"delta": 1}, headers={"Authorization": "Bearer my-secret-token"}).status_code == 200
+    assert client.post("/adjust", json={"delta": -1}, headers={"X-API-Key": "my-secret-token"}).status_code == 200
+
+    # Opt-in full route protection still keeps /health open
+    monkeypatch.setattr(CONFIG, "api_auth_all_routes", True)
+    assert client.get("/health").status_code == 200
+    assert client.get("/status").status_code == 401
+    assert client.get("/status", headers={"X-API-Key": "my-secret-token"}).status_code == 200
+
+
+def test_sse_stream_events_and_subscriber_cap():
+    """GET /stream/events emits initial status, pushes live activity, enforces cap, and cleans up."""
+    import asyncio
+    import src.api as api
+    from src.events_bus import event_broadcaster
+
+    event_broadcaster.clear()
+
+    class _FakeRequest:
+        async def is_disconnected(self):
+            return False
+
+    async def _run():
+        resp = await api.stream_events(_FakeRequest())
+        assert resp.media_type == "text/event-stream"
+        assert resp.headers["cache-control"] == "no-cache"
+        assert resp.headers["x-accel-buffering"] == "no"
+
+        try:
+            first_chunk = await resp.body_iterator.__anext__()
+            assert "event: status" in first_chunk
+
+            event_broadcaster.publish("activity", {"id": 99, "event_type": "ENTER"})
+            second_chunk = await resp.body_iterator.__anext__()
+            assert "event: activity" in second_chunk
+            assert '"ENTER"' in second_chunk
+        finally:
+            await resp.body_iterator.aclose()
+
+        assert event_broadcaster.subscriber_count() == 0
+
+        # Subscriber cap returns 503
+        loop = asyncio.get_running_loop()
+        queues = [event_broadcaster.subscribe(loop) for _ in range(event_broadcaster.max_subscribers)]
+        try:
+            r503 = client.get("/stream/events")
+            assert r503.status_code == 503
+        finally:
+            for q in queues:
+                if q is not None:
+                    event_broadcaster.unsubscribe(q)
+        assert event_broadcaster.subscriber_count() == 0
+
+    asyncio.run(_run())
+
+
+def test_mjpeg_stream_and_viewer_cap(monkeypatch):
+    """GET /stream/mjpeg streams multipart JPEG frames and enforces MAX_MJPEG_VIEWERS."""
+    import asyncio
+    import numpy as np
+    import src.api as api
+    from src.pipeline import FrameRegistry
+
+    FrameRegistry.set_frame(np.zeros((40, 60, 3), dtype=np.uint8))
+
+    class _FakeRequest:
+        async def is_disconnected(self):
+            return False
+
+    async def _run():
+        resp = await api.stream_mjpeg(
+            _FakeRequest(),
+            draw_tripwire=False,
+            draw_roi=False,
+            enhance_low_light=False,
+            enhancement_method=None,
+            width=None,
+            height=None,
+            fps=10.0,
+        )
+        assert resp.media_type.startswith("multipart/x-mixed-replace")
+        try:
+            chunk = await resp.body_iterator.__anext__()
+            assert b"--frame\r\n" in chunk
+            assert b"Content-Type: image/jpeg" in chunk
+            assert b"\xff\xd8" in chunk
+        finally:
+            await resp.body_iterator.aclose()
+
+        assert api._mjpeg_viewers == 0
+
+        # Viewer cap -> 503
+        monkeypatch.setattr(api, "_mjpeg_viewers", api.MAX_MJPEG_VIEWERS)
+        r503 = client.get("/stream/mjpeg")
+        assert r503.status_code == 503
+
+    asyncio.run(_run())

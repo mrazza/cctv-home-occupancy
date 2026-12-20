@@ -5,10 +5,13 @@ import cv2
 import time
 import threading
 import logging
+import numpy as np
+from dataclasses import asdict
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Tuple
 from src.types import CrossingEvent
 from src.config import CONFIG
+from src.events_bus import event_broadcaster
 from src.motion_detector import MotionDetector
 from src.object_tracker import ObjectTracker
 from src.database import DatabaseManager
@@ -39,6 +42,8 @@ class FrameRegistry:
     _last_frame: Optional[cv2.Mat] = None
     _last_timestamp: float = 0.0
     _last_timestamp_iso: Optional[str] = None
+    _frame_seq: int = 0
+    _frame_shape: Optional[Tuple[int, int]] = None
 
     @classmethod
     def set_frame(cls, frame: cv2.Mat):
@@ -48,6 +53,8 @@ class FrameRegistry:
             cls._last_frame = frame.copy()
             cls._last_timestamp = time.time()
             cls._last_timestamp_iso = datetime.now().isoformat()
+            cls._frame_seq += 1
+            cls._frame_shape = (int(frame.shape[0]), int(frame.shape[1]))
 
     @classmethod
     def get_frame(cls) -> Optional[cv2.Mat]:
@@ -56,6 +63,22 @@ class FrameRegistry:
             if cls._last_frame is not None:
                 return cls._last_frame.copy()
             return None
+
+    @classmethod
+    def get_frame_with_meta(cls) -> Tuple[Optional[cv2.Mat], int, Optional[str]]:
+        """Thread-safe retrieval of (frame_copy, frame_seq, timestamp_iso)."""
+        with cls._lock:
+            frame = cls._last_frame.copy() if cls._last_frame is not None else None
+            return frame, cls._frame_seq, cls._last_timestamp_iso
+
+    @classmethod
+    def get_meta(cls) -> Tuple[int, Optional[str], Optional[Tuple[int, int]]]:
+        """Thread-safe retrieval of (frame_seq, timestamp_iso, (height, width)) without copying frame."""
+        with cls._lock:
+            shape = cls._frame_shape
+            if shape is None and cls._last_frame is not None:
+                shape = (int(cls._last_frame.shape[0]), int(cls._last_frame.shape[1]))
+            return cls._frame_seq, cls._last_timestamp_iso, shape
 
     @classmethod
     def get_last_timestamp_iso(cls) -> Optional[str]:
@@ -114,6 +137,8 @@ class PipelineOrchestrator:
         self._last_frame_proc_time: Optional[float] = None
         self.near_miss_count: int = 0
         self._last_near_miss_time: float = 0.0
+        self._cumulative_reconnects: int = 0
+        self._cumulative_dropped_frames: int = 0
         
         # On-Demand event-driven settings
         self.active_until = 0.0
@@ -124,11 +149,67 @@ class PipelineOrchestrator:
         OrchestratorRegistry.set_instance(self)
         logger.info(f"PipelineOrchestrator initialized. Cooldown frames: {cooldown_frames}, FPS limit: {fps_limit}")
 
+    @property
+    def rtsp_reconnect_count(self) -> int:
+        reader = self.reader
+        cur = getattr(reader, "reconnect_count", 0) if reader is not None else 0
+        cur_int = int(cur) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0
+        return self._cumulative_reconnects + cur_int
+
+    @property
+    def dropped_frames(self) -> int:
+        reader = self.reader
+        cur = getattr(reader, "dropped_frames", 0) if reader is not None else 0
+        cur_int = int(cur) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0
+        return self._cumulative_dropped_frames + cur_int
+
+    def _accumulate_reader_stats(self, reader: Optional[ThreadedVideoReader]) -> None:
+        if reader is None:
+            return
+        rc = getattr(reader, "reconnect_count", 0)
+        df = getattr(reader, "dropped_frames", 0)
+        if isinstance(rc, (int, float)) and not isinstance(rc, bool):
+            self._cumulative_reconnects += int(rc)
+        if isinstance(df, (int, float)) and not isinstance(df, bool):
+            self._cumulative_dropped_frames += int(df)
+
+    def _build_status_payload(self) -> Dict[str, Any]:
+        state = self.db.get_current_state()
+        histories = getattr(getattr(self, "object_tracker", None), "track_histories", None)
+        active_tracks = len(histories) if isinstance(histories, dict) else None
+        return {
+            "is_someone_home": state.is_someone_home,
+            "current_occupancy": state.current_occupancy,
+            "last_updated": state.last_updated or "",
+            "last_processed_frame": FrameRegistry.get_last_timestamp_iso(),
+            "system_state": self.state,
+            "current_session_id": getattr(getattr(self, "object_tracker", None), "session_id", None),
+            "full_luminance": float(self.last_luminance) if isinstance(self.last_luminance, (int, float)) else None,
+            "roi_luminance": float(self.last_roi_luminance) if isinstance(self.last_roi_luminance, (int, float)) else None,
+            "effective_fps": float(self.effective_fps) if isinstance(self.effective_fps, (int, float)) else None,
+            "active_tracks": active_tracks,
+            "model_name": CONFIG.model_name,
+            "near_miss_count": self.near_miss_count,
+            "state_changed_at": self.state_changed_at,
+            "crossing_mode": CONFIG.crossing_mode,
+            "tracker_point": CONFIG.tracker_point,
+            "trigger_mode": CONFIG.trigger_mode,
+        }
+
+    def _publish_status(self) -> None:
+        if event_broadcaster.subscriber_count() <= 0:
+            return
+        try:
+            event_broadcaster.publish("status", self._build_status_payload())
+        except Exception as exc:
+            logger.debug(f"Failed to publish SSE status event: {exc}")
+
     def _set_state(self, new_state: str):
         """Updates pipeline state and records state_changed_at only on actual transitions."""
         if new_state != self.state:
             self.state = new_state
             self.state_changed_at = datetime.now().isoformat()
+            self._publish_status()
 
     def trigger_event_window(self, duration: int):
         """Triggers or extends the active window for on-demand stream processing."""
@@ -276,8 +357,26 @@ class PipelineOrchestrator:
                     blur_metric=blur_metric,
                     roi_luminance=roi_luminance,
                     impute_missing_arrivals=CONFIG.occupancy_impute_missing_arrivals,
+                    reason=getattr(event, "reason", None),
+                    frame_width=getattr(event, "frame_width", None) or int(frame.shape[1]),
+                    frame_height=getattr(event, "frame_height", None) or int(frame.shape[0]),
+                    first_point=getattr(event, "first_point", None),
+                    last_point=getattr(event, "last_point", None),
+                    trajectory=getattr(event, "trajectory", None),
                 )
                 logger.info(f"Successfully logged crossing event to DB (Event ID: {event_id})")
+
+                # Publish SSE activity & status events without blocking CV loop
+                if event_broadcaster.subscriber_count() > 0:
+                    try:
+                        db_ev = self.db.get_event_by_id(event_id) if hasattr(self.db, "get_event_by_id") else None
+                        if db_ev is not None:
+                            ev_payload = asdict(db_ev)
+                            ev_payload["has_clip"] = bool(ev_payload.get("clip_path") and os.path.exists(ev_payload["clip_path"]))
+                            event_broadcaster.publish("activity", ev_payload)
+                        event_broadcaster.publish("status", self._build_status_payload())
+                    except Exception as sse_err:
+                        logger.debug(f"Failed to publish SSE activity event: {sse_err}")
 
                 # Diagnostic video clip capture
                 if CONFIG.diagnostic_clip_enabled and self.reader is not None:
@@ -287,7 +386,7 @@ class PipelineOrchestrator:
                         )
                         threading.Thread(
                             target=self._save_diagnostic_clip_thread,
-                            args=(f"{event.event_type.lower()}_id{event.tracker_id}", ts_str),
+                            args=(f"{event.event_type.lower()}_id{event.tracker_id}", ts_str, event_id),
                             daemon=True
                         ).start()
                 
@@ -360,7 +459,12 @@ class PipelineOrchestrator:
             logger.exception("Unexpected error occurred while processing a single frame in the pipeline.")
             return []
 
-    def _save_diagnostic_clip_thread(self, prefix: str, timestamp_str: Optional[str] = None):
+    def _save_diagnostic_clip_thread(
+        self,
+        prefix: str,
+        timestamp_str: Optional[str] = None,
+        event_id: Optional[int] = None,
+    ):
         """Asynchronously records a diagnostic video clip (pre + optional post event) from buffered frames."""
         try:
             post_sec = max(0.0, float(CONFIG.diagnostic_clip_post_seconds))
@@ -368,18 +472,20 @@ class PipelineOrchestrator:
                 time.sleep(post_sec)
             total_duration = float(CONFIG.diagnostic_clip_duration) + post_sec
             if self.reader is not None and hasattr(self.reader, 'save_diagnostic_clip'):
-                self.reader.save_diagnostic_clip(
+                clip_path = self.reader.save_diagnostic_clip(
                     output_dir=CONFIG.diagnostic_clip_dir,
                     prefix=prefix,
                     fps=self.fps_limit,
                     duration_sec=total_duration,
                     timestamp_str=timestamp_str
                 )
+                if clip_path and event_id is not None and hasattr(self.db, "update_event_clip_path"):
+                    self.db.update_event_clip_path(event_id, clip_path)
         except Exception as e:
             logger.warning(f"Failed to save diagnostic clip: {e}")
 
     def _save_near_miss_thread(self, metadata: Dict[str, Any]):
-        """Asynchronously saves a near-miss diagnostic clip and trajectory JSON metadata."""
+        """Asynchronously saves a near-miss diagnostic clip, thumbnail JPEG, and trajectory JSON metadata."""
         try:
             if self.reader is None or not hasattr(self.reader, 'save_diagnostic_clip'):
                 return
@@ -394,13 +500,42 @@ class PipelineOrchestrator:
                 timestamp_str=ts_str
             )
             os.makedirs(CONFIG.near_miss_clip_dir, exist_ok=True)
-            meta_path = os.path.join(CONFIG.near_miss_clip_dir, f"{prefix}_{ts_str}.json")
+
+            thumb_filename = None
+            if hasattr(self.reader, "get_buffered_frames"):
+                try:
+                    frames = self.reader.get_buffered_frames(duration_sec=CONFIG.diagnostic_clip_duration)
+                    if isinstance(frames, list) and len(frames) > 0:
+                        mid_entry = frames[len(frames) // 2]
+                        mid_frame = mid_entry[1] if isinstance(mid_entry, (tuple, list)) and len(mid_entry) >= 2 else None
+                        if isinstance(mid_frame, np.ndarray) and mid_frame.size > 0:
+                            cand_thumb = f"{prefix}_{ts_str}.jpg"
+                            thumb_path = os.path.join(CONFIG.near_miss_clip_dir, cand_thumb)
+                            if cv2.imwrite(thumb_path, mid_frame):
+                                thumb_filename = cand_thumb
+                except Exception as thumb_err:
+                    logger.debug(f"Failed to save near-miss thumbnail: {thumb_err}")
+
+            meta_filename = f"{prefix}_{ts_str}.json"
+            meta_path = os.path.join(CONFIG.near_miss_clip_dir, meta_filename)
             payload = dict(metadata)
             payload["clip_path"] = clip_path
             payload["timestamp"] = ts_str
-            with open(meta_path, "w") as f:
+            payload["thumbnail_filename"] = thumb_filename
+            payload.setdefault("rejection_reason", "unknown")
+            payload.setdefault("label", None)
+            with open(meta_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
             logger.info(f"Near-miss diagnostic saved to: {meta_path}")
+
+            if event_broadcaster.subscriber_count() > 0:
+                try:
+                    sse_payload = dict(payload)
+                    sse_payload["meta_filename"] = meta_filename
+                    sse_payload["clip_filename"] = os.path.basename(clip_path) if isinstance(clip_path, str) and clip_path else None
+                    event_broadcaster.publish("near_miss", sse_payload)
+                except Exception as sse_err:
+                    logger.debug(f"Failed to publish SSE near_miss event: {sse_err}")
         except Exception as e:
             logger.warning(f"Failed to save near-miss diagnostic: {e}")
 
@@ -442,6 +577,7 @@ class PipelineOrchestrator:
                                 self.reader = ThreadedVideoReader(rtsp_url, fps_estimate=self.fps_limit).start()
                         elif self.reader is not None:
                             logger.info("Trigger window expired and no active tracks. Stopping ThreadedVideoReader to release RTSP quota...")
+                            self._accumulate_reader_stats(self.reader)
                             self.reader.stop()
                             self.reader = None
                             self._set_state("IDLE")
@@ -464,6 +600,7 @@ class PipelineOrchestrator:
         finally:
             logger.info("Stopping continuous stream processing pipeline...")
             if self.reader is not None:
+                self._accumulate_reader_stats(self.reader)
                 self.reader.stop()
                 self.reader = None
             logger.info("Continuous stream processing pipeline stopped.")

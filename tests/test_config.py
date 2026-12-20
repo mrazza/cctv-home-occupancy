@@ -372,3 +372,19 @@ def test_load_config_upgrade_env_vars(monkeypatch):
     assert cfg.motion_detect_shadows is False
     assert cfg.motion_min_consecutive_frames == 3
     assert cfg.motion_preroll_seconds == 2.0
+
+
+def test_load_config_api_auth_env_vars(monkeypatch):
+    """Verifies optional API token auth env vars parse cleanly."""
+    monkeypatch.setenv("CCTV_CONFIG_PATH", "non_existent.json")
+    monkeypatch.setenv("CCTV_API_TOKEN", "secret-token-123")
+    monkeypatch.setenv("CCTV_API_AUTH_ALL_ROUTES", "true")
+    cfg = load_config()
+    assert cfg.api_token == "secret-token-123"
+    assert cfg.api_auth_all_routes is True
+
+    monkeypatch.setenv("CCTV_API_TOKEN", "null")
+    monkeypatch.setenv("CCTV_API_AUTH_ALL_ROUTES", "false")
+    cfg2 = load_config()
+    assert cfg2.api_token is None
+    assert cfg2.api_auth_all_routes is False

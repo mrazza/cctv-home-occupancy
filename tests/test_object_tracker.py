@@ -1048,3 +1048,134 @@ def test_dual_zone_min_track_frames_defers_enter_and_leave(temp_dir):
         assert len(events_leave) == 1
         assert events_leave[0].event_type == "LEAVE"
         assert tracker.track_confirmed_sides[42] == -1
+
+
+def test_crossing_event_includes_full_trajectory_and_dimensions(temp_dir):
+    """CrossingEvent carries full trajectory (beyond 10-point trail cap) and frame dims."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.5, 0.0), (0.5, 1.0)],
+            snapshot_dir=temp_dir,
+            crossing_mode="dual_zone",
+            dead_zone_width=0.05,
+            tracker_point="centroid",
+        )
+        frame = np.zeros((100, 120, 3), dtype=np.uint8)
+        # 12 frames on side -1 (x=80..91) then cross to side +1 (x=30)
+        for i in range(12):
+            cx = 90 - i
+            mock_yolo.return_value.track.return_value = [
+                MockResult(boxes=MockBoxes([[cx - 5, 30, cx + 5, 70]], [9], [0.85]))
+            ]
+            assert tracker.process_frame(frame) == []
+
+        assert len(tracker.track_histories[9]) == 10
+        mock_yolo.return_value.track.return_value = [
+            MockResult(boxes=MockBoxes([[25, 30, 35, 70]], [9], [0.9]))
+        ]
+        events = tracker.process_frame(frame)
+        assert len(events) == 1
+        ev = events[0]
+        assert ev.frame_width == 120
+        assert ev.frame_height == 100
+        assert len(ev.trajectory) == 13
+        assert ev.first_point == [90.0, 50.0]
+        assert ev.last_point == [30.0, 50.0]
+
+
+def test_near_miss_rejection_reasons(temp_dir):
+    """Expired unmatched tracks receive standardized rejection_reason values."""
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    # 1. Corridor mode: stayed in APPROACH -> never_reached_doorway
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.7, 0.95), (0.7, 0.05)],
+            snapshot_dir=temp_dir,
+            crossing_mode="doorway_corridor",
+            approach_zone=[(0.2, 0.1), (0.65, 0.1), (0.65, 0.99), (0.2, 0.99)],
+            doorway_zone=[(0.70, 0.1), (0.99, 0.1), (0.99, 0.99), (0.70, 0.99)],
+            track_buffer=1,
+            near_miss_min_frames=3,
+            tracker_point="centroid",
+            conf=0.1,
+            track_high_thresh=0.3,
+        )
+        for _ in range(4):
+            mock_yolo.return_value.track.return_value = [
+                MockResult(boxes=MockBoxes([[35, 30, 45, 70]], [11], [0.8]))
+            ]
+            tracker.process_frame(frame)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        collected = []
+        for _ in range(3):
+            tracker.process_frame(frame)
+            collected.extend(tracker.latest_near_misses)
+        assert collected[0]["rejection_reason"] == "never_reached_doorway"
+
+    # 2. Low confidence track
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.7, 0.95), (0.7, 0.05)],
+            snapshot_dir=temp_dir,
+            track_buffer=1,
+            near_miss_min_frames=3,
+            tracker_point="centroid",
+            conf=0.1,
+            track_high_thresh=0.5,
+        )
+        for _ in range(4):
+            mock_yolo.return_value.track.return_value = [
+                MockResult(boxes=MockBoxes([[35, 30, 45, 70]], [12], [0.2]))
+            ]
+            tracker.process_frame(frame)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        collected = []
+        for _ in range(3):
+            tracker.process_frame(frame)
+            collected.extend(tracker.latest_near_misses)
+        assert collected[0]["rejection_reason"] == "low_confidence"
+
+    # 3. Timeout in threshold (zone 0)
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.5, 0.0), (0.5, 1.0)],
+            snapshot_dir=temp_dir,
+            dead_zone_width=0.4,
+            track_buffer=1,
+            near_miss_min_frames=3,
+            tracker_point="centroid",
+        )
+        for _ in range(4):
+            mock_yolo.return_value.track.return_value = [
+                MockResult(boxes=MockBoxes([[45, 30, 55, 70]], [13], [0.9]))
+            ]
+            tracker.process_frame(frame)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        collected = []
+        for _ in range(3):
+            tracker.process_frame(frame)
+            collected.extend(tracker.latest_near_misses)
+        assert collected[0]["rejection_reason"] == "timeout_in_threshold"
+
+    # 4. too_few_frames suppression takes precedence
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.5, 0.0), (0.5, 1.0)],
+            snapshot_dir=temp_dir,
+            min_track_frames=10,
+            track_buffer=1,
+            near_miss_min_frames=3,
+            tracker_point="centroid",
+        )
+        for _ in range(4):
+            mock_yolo.return_value.track.return_value = [
+                MockResult(boxes=MockBoxes([[35, 30, 45, 70]], [14], [0.9]))
+            ]
+            tracker.process_frame(frame)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        collected = []
+        for _ in range(3):
+            tracker.process_frame(frame)
+            collected.extend(tracker.latest_near_misses)
+        assert collected[0]["rejection_reason"] == "too_few_frames"

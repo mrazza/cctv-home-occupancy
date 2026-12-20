@@ -47,6 +47,8 @@ class ThreadedVideoReader:
         self.thread: Optional[threading.Thread] = None
         self._last_read_time = time.time()
         self._frame_count = 0
+        self.reconnect_count = 0
+        self.dropped_frames = 0
         
         buffer_fps = max(1, int(fps_estimate if fps_estimate is not None else CONFIG.fps_limit))
         self._buffer_fps = float(buffer_fps)
@@ -130,6 +132,7 @@ class ThreadedVideoReader:
         while self.running:
             if not self.cap.isOpened():
                 logger.warning(f"RTSP stream connection lost or not opened. Attempting to reconnect to source: {self.src}")
+                self.reconnect_count += 1
                 self.cap.release()
                 time.sleep(1.0)
                 self.cap = cv2.VideoCapture(self.src)
@@ -156,6 +159,8 @@ class ThreadedVideoReader:
                     or (now_ts - self._last_buffer_time) >= (self._buffer_min_interval * 0.9)
                 )
                 with self.lock:
+                    if self.ret:
+                        self.dropped_frames += 1
                     self.ret = True
                     self.frame = frame
                     if should_buffer:
@@ -169,6 +174,7 @@ class ThreadedVideoReader:
                 # If we haven't successfully read a frame for more than 10.0 seconds, trigger reconnect
                 if time.time() - self._last_read_time > 10.0:
                     logger.warning(f"RTSP stream read timeout (> 10s) or read failure. Reconnecting to source: {self.src}")
+                    self.reconnect_count += 1
                     self.cap.release()
                     time.sleep(1.0)
                     self.cap = cv2.VideoCapture(self.src)

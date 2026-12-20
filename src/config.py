@@ -20,6 +20,8 @@ class CameraConfig(BaseModel):
     # API Server Settings
     host: str = Field(default="0.0.0.0", description="IP address to bind the API server to")
     port: int = Field(default=8000, description="Port to bind the API server to")
+    api_token: Optional[str] = Field(default=None, description="Optional API token (CCTV_API_TOKEN) for protecting mutating/API endpoints")
+    api_auth_all_routes: bool = Field(default=False, description="When true and api_token is set, also require auth on read and stream endpoints (excluding /health)")
     
     # Logging Settings
     log_level: str = Field(default="INFO", description="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)")
@@ -287,6 +289,8 @@ def load_config() -> CameraConfig:
         "CCTV_FPS_LIMIT": ("fps_limit", int),
         "CCTV_HOST": ("host", str),
         "CCTV_PORT": ("port", int),
+        "CCTV_API_TOKEN": ("api_token", _parse_optional_str),
+        "CCTV_API_AUTH_ALL_ROUTES": ("api_auth_all_routes", _parse_bool),
         "CCTV_LOG_LEVEL": ("log_level", str),
         "CCTV_LOG_FILE": ("log_file", _parse_optional_str),
         "CCTV_LOG_MAX_BYTES": ("log_max_bytes", int),

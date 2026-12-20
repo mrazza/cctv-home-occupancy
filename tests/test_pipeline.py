@@ -1014,3 +1014,171 @@ def test_threaded_video_reader_throttles_frame_buffer(monkeypatch):
         assert len(reader.frame_buffer) == 3
         buffered_vals = [int(f[0, 0, 0]) for _, f in reader.frame_buffer]
         assert buffered_vals == [0, 2, 4]
+
+
+def test_pipeline_updates_event_clip_path_after_save(db_manager, monkeypatch, temp_dir):
+    """Diagnostic clip thread writes clip_path back to the events_log row."""
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_enabled", True)
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", temp_dir)
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_low_light_only", False)
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_post_seconds", 0.0)
+
+    mock_md = MagicMock(spec=MotionDetector)
+    mock_md.detect.return_value = True
+    mock_ot = MagicMock(spec=ObjectTracker)
+    mock_ot.session_id = "clip-backfill-sess"
+    mock_ot.track_histories = {}
+    mock_ot.process_frame.return_value = [
+        CrossingEvent(
+            event_type="ENTER",
+            tracker_id=21,
+            confidence=0.92,
+            snapshot_path="snapshots/enter_id21_20261219_120000_000000.jpg",
+            reason="corridor_cross",
+            frame_width=640,
+            frame_height=480,
+            first_point=[100.0, 200.0],
+            last_point=[300.0, 200.0],
+            trajectory=[[100.0, 200.0], [200.0, 200.0], [300.0, 200.0]],
+        )
+    ]
+
+    orchestrator = PipelineOrchestrator(db_manager=db_manager, motion_detector=mock_md, object_tracker=mock_ot)
+    expected_clip = os.path.join(temp_dir, "enter_id21_20261219_120000_000000.mp4")
+    mock_reader = MagicMock()
+    mock_reader.save_diagnostic_clip.return_value = expected_clip
+    orchestrator.reader = mock_reader
+
+    orchestrator.process_single_frame(np.zeros((480, 640, 3), dtype=np.uint8))
+    time.sleep(0.15)
+
+    ev = db_manager.get_recent_events(limit=1)[0]
+    assert ev.clip_path == expected_clip
+    assert ev.reason == "corridor_cross"
+    assert ev.occupancy_before == 0
+    assert ev.occupancy_after == 1
+    assert ev.trajectory == [[100.0, 200.0], [200.0, 200.0], [300.0, 200.0]]
+
+
+def test_pipeline_near_miss_saves_thumbnail_and_rejection_reason(db_manager, monkeypatch, temp_dir):
+    """Near-miss thread writes a JPEG thumbnail from buffered frames and records rejection_reason."""
+    import json
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "near_miss_clip_enabled", True)
+    monkeypatch.setattr(CONFIG, "near_miss_clip_dir", temp_dir)
+    monkeypatch.setattr(CONFIG, "near_miss_cooldown_seconds", 0.0)
+
+    mock_md = MagicMock(spec=MotionDetector)
+    mock_md.detect.return_value = True
+    mock_ot = MagicMock(spec=ObjectTracker)
+    mock_ot.session_id = "nm-thumb-sess"
+    mock_ot.track_histories = {}
+    mock_ot.process_frame.return_value = []
+    mock_ot.latest_near_misses = [{
+        "tracker_id": 77,
+        "frames_seen": 12,
+        "origin_zone": -1,
+        "last_side": -1,
+        "max_conf": 0.8,
+        "first_point": [10.0, 20.0],
+        "last_point": [30.0, 40.0],
+        "trajectory": [[10.0, 20.0], [30.0, 40.0]],
+        "rejection_reason": "never_reached_doorway",
+    }]
+
+    orchestrator = PipelineOrchestrator(db_manager=db_manager, motion_detector=mock_md, object_tracker=mock_ot)
+    mock_reader = MagicMock()
+    mock_reader.save_diagnostic_clip.return_value = os.path.join(temp_dir, "near_miss_id77.mp4")
+    mock_reader.get_buffered_frames.return_value = [
+        (1.0, np.full((60, 80, 3), 10, dtype=np.uint8)),
+        (2.0, np.full((60, 80, 3), 128, dtype=np.uint8)),
+        (3.0, np.full((60, 80, 3), 240, dtype=np.uint8)),
+    ]
+    orchestrator.reader = mock_reader
+
+    orchestrator.process_single_frame(np.zeros((60, 80, 3), dtype=np.uint8))
+    time.sleep(0.15)
+
+    json_files = [f for f in os.listdir(temp_dir) if f.endswith(".json")]
+    assert len(json_files) == 1
+    with open(os.path.join(temp_dir, json_files[0]), "r") as f:
+        meta = json.load(f)
+    assert meta["rejection_reason"] == "never_reached_doorway"
+    assert meta["thumbnail_filename"] is not None
+    assert meta["thumbnail_filename"].endswith(".jpg")
+    assert os.path.exists(os.path.join(temp_dir, meta["thumbnail_filename"]))
+
+
+def test_threaded_video_reader_tracks_reconnects_and_dropped_frames():
+    """ThreadedVideoReader increments dropped_frames when overwriting unconsumed frames and reconnect_count on reconnect."""
+    with patch("src.video_reader.cv2.VideoCapture") as mock_vc_class:
+        mock_cap = MagicMock()
+        mock_vc_class.return_value = mock_cap
+        mock_cap.isOpened.return_value = True
+
+        reader = ThreadedVideoReader("rtsp://test-url")
+        frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        calls = {"n": 0}
+
+        def fake_read():
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                return True, frame
+            reader.running = False
+            return False, None
+
+        mock_cap.read.side_effect = fake_read
+        reader.running = True
+        reader._update()
+        assert reader.dropped_frames == 2
+
+        # Trigger timeout reconnect
+        reader._last_read_time = time.time() - 20.0
+        reader.running = True
+        calls["n"] = 0
+
+        def fake_read_fail():
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                reader.running = False
+            return False, None
+
+        mock_cap.read.side_effect = fake_read_fail
+        with patch("time.sleep"):
+            reader._update()
+        assert reader.reconnect_count >= 1
+
+
+def test_pipeline_publishes_sse_events(db_manager):
+    """PipelineOrchestrator broadcasts status and activity events to subscribed SSE queues."""
+    import asyncio
+    from src.events_bus import event_broadcaster
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        q = event_broadcaster.subscribe(loop)
+        try:
+            mock_md = MagicMock(spec=MotionDetector)
+            mock_md.detect.return_value = True
+            mock_ot = MagicMock(spec=ObjectTracker)
+            mock_ot.session_id = "sse-sess"
+            mock_ot.track_histories = {}
+            mock_ot.process_frame.return_value = [
+                CrossingEvent(event_type="ENTER", tracker_id=5, confidence=0.9, snapshot_path=None, reason="dual_zone_cross")
+            ]
+            orch = PipelineOrchestrator(db_manager=db_manager, motion_detector=mock_md, object_tracker=mock_ot)
+            orch.process_single_frame(np.zeros((20, 20, 3), dtype=np.uint8))
+            await asyncio.sleep(0)
+            received = []
+            while not q.empty():
+                received.append(q.get_nowait())
+            names = [name for name, _ in received]
+            assert "status" in names
+            assert "activity" in names
+        finally:
+            event_broadcaster.unsubscribe(q)
+
+    asyncio.run(_run())
