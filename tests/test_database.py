@@ -211,7 +211,8 @@ def test_database_migration_preserves_rows_and_allows_porch_visit(temp_dir):
         """)
         conn.execute("INSERT INTO presence_state (id, is_someone_home, current_occupancy) VALUES (1, 1, 2);")
         conn.execute(
-            "INSERT INTO events_log (event_type, tracker_id, confidence, luminance, blur_metric) VALUES ('ENTER', 7, 0.85, 60.0, 200.0);"
+            "INSERT INTO events_log (event_type, tracker_id, confidence, timestamp, luminance, blur_metric) "
+            "VALUES ('ENTER', 7, 0.85, '2026-01-01T00:00:00', 60.0, 200.0);"
         )
         conn.commit()
     conn.close()
@@ -250,3 +251,13 @@ def test_database_impute_missing_arrivals(db_manager):
     assert len(events) == 2
     types = {e.event_type for e in events}
     assert types == {"LEAVE", "INFERRED_ENTER"}
+
+
+def test_database_connection_sets_synchronous_normal(db_manager):
+    """PRAGMA synchronous is per-connection in SQLite; get_connection must set NORMAL (1)."""
+    conn = db_manager.get_connection()
+    try:
+        sync_val = conn.execute("PRAGMA synchronous;").fetchone()[0]
+    finally:
+        conn.close()
+    assert sync_val == 1

@@ -1,8 +1,10 @@
 import os
+import re
 import glob
 import json
 import logging
 import subprocess
+import tempfile
 import cv2
 import numpy as np
 from dataclasses import asdict
@@ -71,21 +73,29 @@ def _serve_web_video(filepath: str, base_dir: str) -> FileResponse:
     web_filepath = os.path.join(cache_dir, f"{clip_base}_h264.mp4")
 
     if not os.path.exists(web_filepath):
-        tmp_filepath = f"{web_filepath}.{os.getpid()}.tmp.mp4"
-        cmd = [
-            "ffmpeg", "-y", "-i", filepath,
-            "-c:v", "libx264", "-preset", "ultrafast",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            tmp_filepath
-        ]
+        tmp_filepath = None
         try:
+            with tempfile.NamedTemporaryFile(
+                dir=cache_dir,
+                prefix=f".{clip_base}_",
+                suffix=".tmp.mp4",
+                delete=False,
+            ) as tmp_file:
+                tmp_filepath = tmp_file.name
+            cmd = [
+                "ffmpeg", "-y", "-i", filepath,
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                tmp_filepath,
+            ]
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if res.returncode == 0 and os.path.exists(tmp_filepath):
                 os.replace(tmp_filepath, web_filepath)
-            elif os.path.exists(tmp_filepath):
-                os.remove(tmp_filepath)
+                tmp_filepath = None
         except Exception:
-            if os.path.exists(tmp_filepath):
+            pass
+        finally:
+            if tmp_filepath and os.path.exists(tmp_filepath):
                 try:
                     os.remove(tmp_filepath)
                 except OSError:
@@ -256,18 +266,28 @@ def get_clip(filename: str):
     """
     # 1. Resolve file path securely (exact or prefix match to resolve microsecond drift)
     filepath = _safe_resolve_path(CONFIG.diagnostic_clip_dir, filename)
+    ext = os.path.splitext(filename)[1].lower()
+    if filename.startswith(".") or ext not in {".mp4", ".avi"}:
+        raise HTTPException(status_code=400, detail="Unsupported clip file type")
     if not os.path.exists(filepath):
         safe_name = os.path.basename(filename)
-        base, ext = os.path.splitext(safe_name)
-        # Match by prefix without microsecond suffix (e.g. 'leave_id105576_20261017_175906')
-        prefix = base.rsplit("_", 1)[0]
-        matches = glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(prefix)}*{glob.escape(ext)}"))
-        if not matches:
-            rparts = base.rsplit("_", 2)
-            if len(rparts) == 3:
+        base, raw_ext = os.path.splitext(safe_name)
+        matches = []
+        m = re.match(r"^(?P<head>.+)_(?P<date>\d{8})_(?P<time>\d{6})(?:_(?P<us>\d{6}))?$", base)
+        if m:
+            head = m.group("head")
+            date_part = m.group("date")
+            time_part = m.group("time")
+            sec_prefix = f"{head}_{date_part}_{time_part}"
+            matches = sorted(
+                glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(sec_prefix)}*{glob.escape(raw_ext)}"))
+            )
+            if not matches:
                 # Keeps event_type (including underscored types like 'porch_visit'), tracker ID, and YYYYMMDD date
-                alt_prefix = rparts[0]
-                matches = glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(alt_prefix)}*{glob.escape(ext)}"))
+                date_prefix = f"{head}_{date_part}_"
+                matches = sorted(
+                    glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(date_prefix)}*{glob.escape(raw_ext)}"))
+                )
         if matches:
             filepath = matches[0]
         else:

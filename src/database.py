@@ -26,6 +26,7 @@ class DatabaseManager:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         return conn
 
     def init_db(self):
@@ -38,7 +39,6 @@ class DatabaseManager:
         conn = self.get_connection()
         try:
             conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
             with conn:
                 # Table 1: presence_state (Single row table)
                 conn.execute("""
