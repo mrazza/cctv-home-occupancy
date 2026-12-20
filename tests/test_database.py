@@ -528,3 +528,45 @@ def test_database_backfill_clip_paths_single_pass_performance(temp_dir):
     assert updated == 200
     assert elapsed < 0.5
     assert db.backfill_clip_paths(clip_dir) == 0
+
+
+def test_database_backfill_does_not_match_different_time_same_day(temp_dir):
+    """backfill_clip_paths only matches exact or same-second drifted clips, never different times on the same day."""
+    import os
+
+    clip_dir = os.path.join(temp_dir, "clips_strict")
+    os.makedirs(clip_dir, exist_ok=True)
+    # Later clip reusing tracker_id 1417 on the same day
+    later_clip = os.path.join(clip_dir, "leave_id1417_20261219_220000_000000.mp4")
+    with open(later_clip, "wb") as f:
+        f.write(b"later")
+
+    db_path = os.path.join(temp_dir, "strict.db")
+    db = DatabaseManager(db_path)
+    eid = db.log_event("LEAVE", tracker_id=1417, snapshot_path="snapshots/leave_id1417_20261219_100000_000000.jpg")
+    assert db.backfill_clip_paths(clip_dir) == 0
+    assert db.get_event_by_id(eid).clip_path is None
+
+
+def test_database_force_reset_normalizes_true_zero_and_cursor_order(db_manager):
+    """force_reset_state(True, 0) normalizes to (True, 1); before_id orders strictly by id DESC."""
+    eid = db_manager.force_reset_state(is_someone_home=True, current_occupancy=0, reason="check")
+    state = db_manager.get_current_state()
+    assert state.is_someone_home is True
+    assert state.current_occupancy == 1
+    assert db_manager.get_event_by_id(eid).occupancy_after == 1
+
+    # Insert rows with reversed timestamps (simulating DST fallback / clock jump)
+    conn = db_manager.get_connection()
+    with conn:
+        conn.execute(
+            "INSERT INTO events_log (event_type, timestamp) VALUES ('ENTER', '2026-11-01T01:55:00'), "
+            "('ENTER', '2026-11-01T01:10:00'), ('ENTER', '2026-11-01T01:30:00')"
+        )
+        conn.commit()
+    ids = [r[0] for r in conn.execute("SELECT id FROM events_log ORDER BY id DESC").fetchall()]
+    conn.close()
+
+    # before_id cursor must return rows strictly ordered by id DESC regardless of timestamp
+    evs, _ = db_manager.query_events(before_id=ids[0], limit=10)
+    assert [e.id for e in evs] == ids[1:]

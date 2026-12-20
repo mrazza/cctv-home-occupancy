@@ -20,6 +20,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers, MutableHeaders
 
 from src import __version__
 from src.config import CONFIG
@@ -100,39 +101,63 @@ _STORAGE_CACHE_TTL_SECONDS = 30.0
 _storage_cache_lock = threading.Lock()
 _storage_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, float]]] = {}
 
-# Initialize Database Manager
-db_manager = DatabaseManager(CONFIG.db_path, clip_dir=CONFIG.diagnostic_clip_dir)
-
-# Ensure snapshot directory exists
-os.makedirs(CONFIG.snapshot_dir, exist_ok=True)
-app.mount("/snapshots", StaticFiles(directory=CONFIG.snapshot_dir), name="snapshots")
-
-# Mount diagnostic clips directory if enabled
-if CONFIG.diagnostic_clip_enabled:
-    os.makedirs(CONFIG.diagnostic_clip_dir, exist_ok=True)
-    app.mount("/clips", StaticFiles(directory=CONFIG.diagnostic_clip_dir), name="clips")
-
 _IMMUTABLE_HEADERS = {"Cache-Control": "public, max-age=86400, immutable"}
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 _NO_CACHE_HEADERS = {"Cache-Control": "no-cache"}
 
 
-def _verify_token(request: Request) -> None:
+def _is_valid_token_headers(headers) -> bool:
     expected = CONFIG.api_token
     if not expected:
-        return
+        return True
     provided: Optional[str] = None
-    auth_header = request.headers.get("authorization")
+    auth_header = headers.get("authorization")
     if auth_header:
         parts = auth_header.split(" ", 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
             provided = parts[1].strip()
     if provided is None:
-        api_key_header = request.headers.get("x-api-key")
+        api_key_header = headers.get("x-api-key")
         if api_key_header:
             provided = api_key_header.strip()
-    if not provided or not hmac.compare_digest(provided, expected):
+    return bool(provided) and hmac.compare_digest(provided, expected)
+
+
+def _verify_token(request: Request) -> None:
+    if not _is_valid_token_headers(request.headers):
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+class _ProtectedStaticFiles(StaticFiles):
+    """StaticFiles mount that enforces API token auth (when configured for all routes) and immutable Cache-Control."""
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and CONFIG.api_token and CONFIG.api_auth_all_routes:
+            if not _is_valid_token_headers(Headers(scope=scope)):
+                response = JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+                await response(scope, receive, send)
+                return
+
+        async def send_with_cache(message):
+            if message.get("type") == "http.response.start" and message.get("status") in (200, 206):
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = _IMMUTABLE_HEADERS["Cache-Control"]
+            await send(message)
+
+        await super().__call__(scope, receive, send_with_cache)
+
+
+# Initialize Database Manager
+db_manager = DatabaseManager(CONFIG.db_path, clip_dir=CONFIG.diagnostic_clip_dir)
+
+# Ensure snapshot directory exists
+os.makedirs(CONFIG.snapshot_dir, exist_ok=True)
+app.mount("/snapshots", _ProtectedStaticFiles(directory=CONFIG.snapshot_dir), name="snapshots")
+
+# Mount diagnostic clips directory if enabled
+if CONFIG.diagnostic_clip_enabled:
+    os.makedirs(CONFIG.diagnostic_clip_dir, exist_ok=True)
+    app.mount("/clips", _ProtectedStaticFiles(directory=CONFIG.diagnostic_clip_dir), name="clips")
 
 
 def _require_mutating_auth(request: Request) -> None:
@@ -718,15 +743,15 @@ def manual_reset(payload: ResetRequest):
     """
     Manually overrides/reconciles the household occupancy state.
     Contradictory payloads are normalized (is_someone_home=False forces occupancy=0;
-    occupancy > 0 forces is_someone_home=True).
+    is_someone_home=True with occupancy=0 forces occupancy=1).
     """
     try:
         occ = max(0, payload.current_occupancy)
         is_home = payload.is_someone_home
         if not is_home:
             occ = 0
-        elif occ > 0:
-            is_home = True
+        elif occ == 0:
+            occ = 1
 
         if payload.reason is None:
             event_id = db_manager.force_reset_state(
@@ -1185,9 +1210,16 @@ def delete_near_miss(meta_filename: str):
     from src.pipeline import OrchestratorRegistry
     orchestrator = OrchestratorRegistry.get_instance()
     if orchestrator is not None:
-        cur_nm = getattr(orchestrator, "near_miss_count", None)
-        if isinstance(cur_nm, int) and not isinstance(cur_nm, bool) and cur_nm > 0:
-            orchestrator.near_miss_count = cur_nm - 1
+        lock = getattr(orchestrator, "lock", None)
+        if lock is not None and hasattr(lock, "__enter__"):
+            with lock:
+                cur_nm = getattr(orchestrator, "near_miss_count", None)
+                if isinstance(cur_nm, int) and not isinstance(cur_nm, bool) and cur_nm > 0:
+                    orchestrator.near_miss_count = cur_nm - 1
+        else:
+            cur_nm = getattr(orchestrator, "near_miss_count", None)
+            if isinstance(cur_nm, int) and not isinstance(cur_nm, bool) and cur_nm > 0:
+                orchestrator.near_miss_count = cur_nm - 1
 
     return {"status": "deleted", "meta_filename": meta_filename}
 
@@ -1266,11 +1298,15 @@ async def stream_events(request: Request):
         try:
             if _streams_shutting_down or event_broadcaster.is_shutting_down():
                 return
-            yield _format_sse("status", _build_status_response().model_dump())
+            initial_status = await asyncio.to_thread(_build_status_response)
+            yield _format_sse("status", initial_status.model_dump())
             while True:
                 if _streams_shutting_down or event_broadcaster.is_shutting_down() or await request.is_disconnected():
                     break
-                timeout = min(SSE_HEARTBEAT_SECONDS, SSE_KEEPALIVE_SECONDS)
+                now = time.monotonic()
+                rem_hb = SSE_HEARTBEAT_SECONDS - (now - last_heartbeat)
+                rem_ka = SSE_KEEPALIVE_SECONDS - (now - last_keepalive)
+                timeout = max(0.01, min(rem_hb, rem_ka))
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=timeout)
                     if item is None:
@@ -1280,16 +1316,15 @@ async def stream_events(request: Request):
                     now = time.monotonic()
                     if event_name == "status":
                         last_heartbeat = now
-                    last_keepalive = now
                 except asyncio.TimeoutError:
                     if _streams_shutting_down or event_broadcaster.is_shutting_down() or await request.is_disconnected():
                         break
                     now = time.monotonic()
                     if (now - last_heartbeat) >= SSE_HEARTBEAT_SECONDS:
-                        yield _format_sse("status", _build_status_response().model_dump())
+                        hb_status = await asyncio.to_thread(_build_status_response)
+                        yield _format_sse("status", hb_status.model_dump())
                         last_heartbeat = now
-                        last_keepalive = now
-                    elif (now - last_keepalive) >= SSE_KEEPALIVE_SECONDS:
+                    if (now - last_keepalive) >= SSE_KEEPALIVE_SECONDS:
                         yield ": keepalive\n\n"
                         last_keepalive = now
         except asyncio.CancelledError:

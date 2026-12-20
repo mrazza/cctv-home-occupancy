@@ -65,7 +65,12 @@ class ClipDirIndex:
                 if date_key not in self.by_date:
                     self.by_date[date_key] = full_path
 
-    def resolve(self, filename: str, allow_prefix_match: bool = True) -> Optional[str]:
+    def resolve(
+        self,
+        filename: str,
+        allow_prefix_match: bool = True,
+        allow_date_fallback: bool = True,
+    ) -> Optional[str]:
         """O(1) safe resolution of filename against the indexed directory."""
         if not filename or filename != os.path.basename(filename) or filename.startswith(".") or ".." in filename or "/" in filename or "\\" in filename:
             return None
@@ -84,10 +89,19 @@ class ClipDirIndex:
         head = m.group("head")
         date_part = m.group("date")
         time_part = m.group("time")
-        return self.by_sec.get((head, date_part, time_part, ext_lower)) or self.by_date.get((head, date_part, ext_lower))
+        sec_hit = self.by_sec.get((head, date_part, time_part, ext_lower))
+        if sec_hit is not None:
+            return sec_hit
+        if allow_date_fallback:
+            return self.by_date.get((head, date_part, ext_lower))
+        return None
 
     def derive_from_snapshot(self, snapshot_path: Optional[str]) -> Optional[str]:
-        """O(1) derivation and resolution of .mp4/.avi clip path from a snapshot path."""
+        """
+        O(1) derivation and resolution of .mp4/.avi clip path from a snapshot path.
+        Uses exact + same-second prefix matching only (no date-wide fallback) so backfill
+        cannot permanently attach an unrelated same-day clip that reused a tracker ID.
+        """
         if not snapshot_path:
             return None
         snap_base = os.path.basename(snapshot_path)
@@ -95,8 +109,8 @@ class ClipDirIndex:
         if not stem or stem.startswith("."):
             return None
         return (
-            self.resolve(f"{stem}.mp4", allow_prefix_match=True)
-            or self.resolve(f"{stem}.avi", allow_prefix_match=True)
+            self.resolve(f"{stem}.mp4", allow_prefix_match=True, allow_date_fallback=False)
+            or self.resolve(f"{stem}.avi", allow_prefix_match=True, allow_date_fallback=False)
         )
 
 
@@ -111,11 +125,12 @@ def resolve_clip_on_disk(
     clip_dir: str,
     filename: str,
     allow_prefix_match: bool = True,
+    allow_date_fallback: bool = True,
 ) -> Optional[str]:
     """
     Safely resolves a video clip filename inside clip_dir, returning its path if present.
-    When allow_prefix_match is True, falls back to second- and date-scoped prefix matching
-    to resolve microsecond drift between snapshot and clip timestamps.
+    When allow_prefix_match is True, falls back to second-scoped prefix matching (and
+    date-scoped fallback when allow_date_fallback is also True) to resolve microsecond drift.
     """
     if not clip_dir or not os.path.isdir(clip_dir):
         return None
@@ -148,7 +163,7 @@ def resolve_clip_on_disk(
     matches = sorted(
         glob.glob(os.path.join(clip_dir, f"{glob.escape(sec_prefix)}*{glob.escape(raw_ext)}"))
     )
-    if not matches:
+    if not matches and allow_date_fallback:
         date_prefix = f"{head}_{date_part}_"
         matches = sorted(
             glob.glob(os.path.join(clip_dir, f"{glob.escape(date_prefix)}*{glob.escape(raw_ext)}"))
@@ -163,7 +178,11 @@ def resolve_clip_on_disk(
 
 
 def derive_clip_from_snapshot(clip_dir: str, snapshot_path: Optional[str]) -> Optional[str]:
-    """Derives and resolves an existing .mp4/.avi clip path in clip_dir from a snapshot path."""
+    """
+    Derives and resolves an existing .mp4/.avi clip path in clip_dir from a snapshot path.
+    Uses exact + same-second prefix matching only (no date-wide fallback) so backfill
+    cannot permanently attach an unrelated same-day clip that reused a tracker ID.
+    """
     if not snapshot_path or not clip_dir or not os.path.isdir(clip_dir):
         return None
     snap_base = os.path.basename(snapshot_path)
@@ -171,8 +190,8 @@ def derive_clip_from_snapshot(clip_dir: str, snapshot_path: Optional[str]) -> Op
     if not stem or stem.startswith("."):
         return None
     return (
-        resolve_clip_on_disk(clip_dir, f"{stem}.mp4", allow_prefix_match=True)
-        or resolve_clip_on_disk(clip_dir, f"{stem}.avi", allow_prefix_match=True)
+        resolve_clip_on_disk(clip_dir, f"{stem}.mp4", allow_prefix_match=True, allow_date_fallback=False)
+        or resolve_clip_on_disk(clip_dir, f"{stem}.avi", allow_prefix_match=True, allow_date_fallback=False)
     )
 
 _EVENTS_SELECT_COLS = (
@@ -500,10 +519,11 @@ class DatabaseManager:
         traj_json = _serialize_trajectory(trajectory)
 
         conn = self.get_connection()
+        conn.isolation_level = None
         try:
-            with conn:
-                now = datetime.now().isoformat()
-
+            now = datetime.now().isoformat()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
                 occ_row = conn.execute(
                     "SELECT current_occupancy FROM presence_state WHERE id = 1"
                 ).fetchone()
@@ -559,8 +579,11 @@ class DatabaseManager:
                         WHERE id = 1
                     """, (delta, delta, now))
 
-                conn.commit()
+                conn.execute("COMMIT")
                 return event_id
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
 
@@ -600,13 +623,15 @@ class DatabaseManager:
         is_home = bool(is_someone_home)
         if not is_home:
             occ = 0
-        elif occ > 0:
-            is_home = True
+        elif occ == 0:
+            occ = 1
 
         conn = self.get_connection()
+        conn.isolation_level = None
         try:
-            with conn:
-                now = datetime.now().isoformat()
+            now = datetime.now().isoformat()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
                 occ_row = conn.execute(
                     "SELECT current_occupancy FROM presence_state WHERE id = 1"
                 ).fetchone()
@@ -629,8 +654,11 @@ class DatabaseManager:
                     WHERE id = 1
                 """, (1 if is_home else 0, occ, now))
 
-                conn.commit()
+                conn.execute("COMMIT")
                 return event_id
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
 
@@ -766,12 +794,13 @@ class DatabaseManager:
             ).fetchone()
             total = int(total_row[0]) if total_row else 0
 
+            order_by = "ORDER BY id DESC" if before_id is not None else "ORDER BY timestamp DESC, id DESC"
             rows = conn.execute(
                 f"""
                 SELECT {_EVENTS_SELECT_COLS}
                 FROM events_log
                 {query_where}
-                ORDER BY timestamp DESC, id DESC
+                {order_by}
                 LIMIT ? OFFSET ?
                 """,
                 [*query_params, int(limit), int(offset)],

@@ -435,7 +435,8 @@ class PipelineOrchestrator:
             # Capture near-miss diagnostic clips (unmatched tracks that lingered in ROI)
             near_misses = getattr(self.object_tracker, "latest_near_misses", None)
             if near_misses and isinstance(near_misses, list):
-                self.near_miss_count += len(near_misses)
+                with self.lock:
+                    self.near_miss_count += len(near_misses)
                 if (
                     CONFIG.near_miss_clip_enabled
                     and self.reader is not None
@@ -492,6 +493,20 @@ class PipelineOrchestrator:
             ts_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             tid = metadata.get("tracker_id", 0)
             prefix = f"near_miss_id{tid}"
+
+            # Capture middle buffered frame BEFORE save_diagnostic_clip runs synchronous ffmpeg
+            mid_frame = None
+            if hasattr(self.reader, "get_buffered_frames"):
+                try:
+                    frames = self.reader.get_buffered_frames(duration_sec=CONFIG.diagnostic_clip_duration)
+                    if isinstance(frames, list) and len(frames) > 0:
+                        mid_entry = frames[len(frames) // 2]
+                        cand = mid_entry[1] if isinstance(mid_entry, (tuple, list)) and len(mid_entry) >= 2 else None
+                        if isinstance(cand, np.ndarray) and cand.size > 0:
+                            mid_frame = cand.copy()
+                except Exception as thumb_err:
+                    logger.debug(f"Failed to capture near-miss thumbnail frame: {thumb_err}")
+
             clip_path = self.reader.save_diagnostic_clip(
                 output_dir=CONFIG.near_miss_clip_dir,
                 prefix=prefix,
@@ -502,17 +517,12 @@ class PipelineOrchestrator:
             os.makedirs(CONFIG.near_miss_clip_dir, exist_ok=True)
 
             thumb_filename = None
-            if hasattr(self.reader, "get_buffered_frames"):
+            if mid_frame is not None:
                 try:
-                    frames = self.reader.get_buffered_frames(duration_sec=CONFIG.diagnostic_clip_duration)
-                    if isinstance(frames, list) and len(frames) > 0:
-                        mid_entry = frames[len(frames) // 2]
-                        mid_frame = mid_entry[1] if isinstance(mid_entry, (tuple, list)) and len(mid_entry) >= 2 else None
-                        if isinstance(mid_frame, np.ndarray) and mid_frame.size > 0:
-                            cand_thumb = f"{prefix}_{ts_str}.jpg"
-                            thumb_path = os.path.join(CONFIG.near_miss_clip_dir, cand_thumb)
-                            if cv2.imwrite(thumb_path, mid_frame):
-                                thumb_filename = cand_thumb
+                    cand_thumb = f"{prefix}_{ts_str}.jpg"
+                    thumb_path = os.path.join(CONFIG.near_miss_clip_dir, cand_thumb)
+                    if cv2.imwrite(thumb_path, mid_frame):
+                        thumb_filename = cand_thumb
                 except Exception as thumb_err:
                     logger.debug(f"Failed to save near-miss thumbnail: {thumb_err}")
 
