@@ -261,3 +261,168 @@ def test_database_connection_sets_synchronous_normal(db_manager):
     finally:
         conn.close()
     assert sync_val == 1
+
+
+def test_database_event_transitions_trajectory_and_clip_update(db_manager):
+    """Records occupancy_before/after, reason, trajectory, and supports updating clip_path."""
+    eid1 = db_manager.log_event(
+        "ENTER",
+        tracker_id=3,
+        confidence=0.91,
+        reason="corridor_cross",
+        frame_width=1280,
+        frame_height=720,
+        first_point=[400.0, 600.0],
+        last_point=[640.0, 300.0],
+        trajectory=[[400.0, 600.0], [520.0, 450.0], [640.0, 300.0]],
+    )
+    eid2 = db_manager.log_event("LEAVE", tracker_id=3, confidence=0.88, reason="doorway_emergence")
+    db_manager.update_event_clip_path(eid1, "diagnostics/clips/enter_id3.mp4")
+
+    ev1 = db_manager.get_event_by_id(eid1)
+    assert ev1 is not None
+    assert ev1.occupancy_before == 0
+    assert ev1.occupancy_after == 1
+    assert ev1.reason == "corridor_cross"
+    assert ev1.clip_path == "diagnostics/clips/enter_id3.mp4"
+    assert ev1.frame_width == 1280
+    assert ev1.frame_height == 720
+    assert ev1.first_point == [400.0, 600.0]
+    assert ev1.last_point == [640.0, 300.0]
+    assert ev1.trajectory == [[400.0, 600.0], [520.0, 450.0], [640.0, 300.0]]
+
+    ev2 = db_manager.get_event_by_id(eid2)
+    assert ev2.occupancy_before == 1
+    assert ev2.occupancy_after == 0
+
+
+def test_database_inferred_enter_transitions(db_manager):
+    """LEAVE at occupancy 0 with imputation logs INFERRED_ENTER 0->1 then LEAVE 1->0."""
+    leave_id = db_manager.log_event("LEAVE", tracker_id=15, impute_missing_arrivals=True)
+    events = db_manager.get_recent_events(limit=5)
+    assert len(events) == 2
+    by_type = {e.event_type: e for e in events}
+    assert by_type["INFERRED_ENTER"].occupancy_before == 0
+    assert by_type["INFERRED_ENTER"].occupancy_after == 1
+    assert "Inferred" in by_type["INFERRED_ENTER"].reason
+    assert by_type["LEAVE"].id == leave_id
+    assert by_type["LEAVE"].occupancy_before == 1
+    assert by_type["LEAVE"].occupancy_after == 0
+
+
+def test_database_adjust_occupancy_atomic_and_clamped(db_manager):
+    """adjust_occupancy increments/decrements atomically and clamps at 0."""
+    eid1, st1 = db_manager.adjust_occupancy(1, reason="Quick +1")
+    assert st1.current_occupancy == 1
+    assert st1.is_someone_home is True
+    ev1 = db_manager.get_event_by_id(eid1)
+    assert ev1.event_type == "FORCE_RESET"
+    assert ev1.occupancy_before == 0
+    assert ev1.occupancy_after == 1
+    assert ev1.reason == "Quick +1"
+
+    eid2, st2 = db_manager.adjust_occupancy(-1)
+    assert st2.current_occupancy == 0
+    assert st2.is_someone_home is False
+    assert db_manager.get_event_by_id(eid2).reason == "Manual adjustment (-1)"
+
+    eid3, st3 = db_manager.adjust_occupancy(-1)
+    assert st3.current_occupancy == 0
+    assert st3.is_someone_home is False
+    ev3 = db_manager.get_event_by_id(eid3)
+    assert ev3.occupancy_before == 0
+    assert ev3.occupancy_after == 0
+
+
+def test_database_force_reset_normalizes_and_records_reason(db_manager):
+    """force_reset_state normalizes contradictory args and records occupancy transition + reason."""
+    db_manager.log_event("ENTER", tracker_id=1)
+    eid = db_manager.force_reset_state(is_someone_home=False, current_occupancy=3, reason="Everyone left")
+    state = db_manager.get_current_state()
+    assert state.is_someone_home is False
+    assert state.current_occupancy == 0
+    ev = db_manager.get_event_by_id(eid)
+    assert ev.occupancy_before == 1
+    assert ev.occupancy_after == 0
+    assert ev.reason == "Everyone left"
+
+
+def test_database_query_events_filters_and_cursor(db_manager):
+    """query_events supports event_type, session_id, since/until, low_light_only, offset, and before_id."""
+    e1 = db_manager.log_event("ENTER", tracker_id=1, session_id="s1", luminance=100.0)
+    e2 = db_manager.log_event("PORCH_VISIT", tracker_id=2, session_id="s1", luminance=30.0)
+    e3 = db_manager.log_event("LEAVE", tracker_id=1, session_id="s2", roi_luminance=20.0, luminance=90.0)
+    e4 = db_manager.log_event("ENTER", tracker_id=3, session_id="s2", luminance=80.0)
+
+    # Filter by event_types
+    evs, total = db_manager.query_events(event_types=["ENTER", "PORCH_VISIT"])
+    assert total == 3
+    assert [e.id for e in evs] == [e4, e2, e1]
+
+    # Filter by session_id
+    evs, total = db_manager.query_events(session_id="s1")
+    assert total == 2
+    assert [e.id for e in evs] == [e2, e1]
+
+    # Filter by low_light_only (uses COALESCE(roi_luminance, luminance))
+    evs, total = db_manager.query_events(low_light_only=True, low_light_threshold=50.0)
+    assert total == 2
+    assert [e.id for e in evs] == [e3, e2]
+
+    # Cursor pagination with before_id
+    evs, total = db_manager.query_events(before_id=e3, limit=10)
+    assert total == 4
+    assert [e.id for e in evs] == [e2, e1]
+
+    # Offset pagination
+    evs, total = db_manager.query_events(limit=2, offset=1)
+    assert total == 4
+    assert [e.id for e in evs] == [e3, e2]
+
+
+def test_database_migration_adds_all_new_columns(temp_dir):
+    """Legacy DB missing new columns is migrated cleanly without losing data."""
+    import os
+    import sqlite3
+
+    legacy_path = os.path.join(temp_dir, "legacy_full.db")
+    conn = sqlite3.connect(legacy_path)
+    with conn:
+        conn.execute("""
+            CREATE TABLE presence_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                is_someone_home BOOLEAN NOT NULL DEFAULT 0,
+                current_occupancy INTEGER NOT NULL DEFAULT 0,
+                last_updated DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        conn.execute("""
+            CREATE TABLE events_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL CHECK(event_type IN ('ENTER', 'LEAVE', 'FORCE_RESET', 'PORCH_VISIT', 'INFERRED_ENTER')),
+                tracker_id INTEGER,
+                confidence REAL,
+                timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                snapshot_path TEXT,
+                session_id TEXT,
+                luminance REAL,
+                blur_metric REAL,
+                roi_luminance REAL
+            );
+        """)
+        conn.execute("INSERT INTO presence_state (id, is_someone_home, current_occupancy) VALUES (1, 1, 1);")
+        conn.execute("INSERT INTO events_log (event_type, tracker_id, timestamp) VALUES ('ENTER', 9, '2026-06-01T12:00:00');")
+    conn.close()
+
+    db = DatabaseManager(legacy_path)
+    events = db.get_recent_events(limit=5)
+    assert len(events) == 1
+    assert events[0].tracker_id == 9
+    assert events[0].clip_path is None
+    assert events[0].trajectory is None
+
+    new_id = db.log_event("LEAVE", tracker_id=9, reason="test", trajectory=[[1.0, 2.0]])
+    ev = db.get_event_by_id(new_id)
+    assert ev.occupancy_before == 1
+    assert ev.occupancy_after == 0
+    assert ev.trajectory == [[1.0, 2.0]]

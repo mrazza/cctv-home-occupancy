@@ -1,8 +1,100 @@
+import json
 import os
 import sqlite3
 from datetime import datetime
-from typing import Optional, Tuple, Dict, Any, List
+from typing import Any, List, Optional, Tuple
 from src.types import PresenceState, DatabaseEvent
+
+_EVENTS_SELECT_COLS = (
+    "id, event_type, tracker_id, confidence, timestamp, snapshot_path, "
+    "session_id, luminance, blur_metric, roi_luminance, clip_path, "
+    "occupancy_before, occupancy_after, reason, frame_width, frame_height, "
+    "first_point, last_point, trajectory"
+)
+
+_EXTRA_COLUMNS = (
+    ("luminance", "REAL"),
+    ("blur_metric", "REAL"),
+    ("roi_luminance", "REAL"),
+    ("clip_path", "TEXT"),
+    ("occupancy_before", "INTEGER"),
+    ("occupancy_after", "INTEGER"),
+    ("reason", "TEXT"),
+    ("frame_width", "INTEGER"),
+    ("frame_height", "INTEGER"),
+    ("first_point", "TEXT"),
+    ("last_point", "TEXT"),
+    ("trajectory", "TEXT"),
+)
+
+
+def _normalize_iso_for_query(ts: str) -> str:
+    """
+    Parses an ISO-8601 timestamp (naive or timezone-aware / trailing 'Z')
+    and normalizes it to a naive local ISO string matching SQLite storage.
+    Raises ValueError if the input is not a valid ISO-8601 timestamp.
+    """
+    if not isinstance(ts, str) or not ts.strip():
+        raise ValueError("Empty timestamp")
+    cleaned = ts.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt.isoformat()
+
+
+def _serialize_point(pt: Any) -> Optional[str]:
+    if pt is None:
+        return None
+    try:
+        return json.dumps([float(pt[0]), float(pt[1])])
+    except Exception:
+        return None
+
+
+def _serialize_trajectory(traj: Any) -> Optional[str]:
+    if traj is None:
+        return None
+    try:
+        return json.dumps([[float(p[0]), float(p[1])] for p in traj])
+    except Exception:
+        return None
+
+
+def _parse_json_field(raw: Any) -> Optional[Any]:
+    if raw is None or not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _row_to_event(row: sqlite3.Row) -> DatabaseEvent:
+    return DatabaseEvent(
+        id=row["id"],
+        event_type=row["event_type"],
+        tracker_id=row["tracker_id"],
+        confidence=row["confidence"],
+        timestamp=row["timestamp"],
+        snapshot_path=row["snapshot_path"],
+        session_id=row["session_id"],
+        luminance=row["luminance"],
+        blur_metric=row["blur_metric"],
+        roi_luminance=row["roi_luminance"],
+        clip_path=row["clip_path"],
+        occupancy_before=row["occupancy_before"],
+        occupancy_after=row["occupancy_after"],
+        reason=row["reason"],
+        frame_width=row["frame_width"],
+        frame_height=row["frame_height"],
+        first_point=_parse_json_field(row["first_point"]),
+        last_point=_parse_json_field(row["last_point"]),
+        trajectory=_parse_json_field(row["trajectory"]),
+    )
+
 
 class DatabaseManager:
     def __init__(self, db_path: str):
@@ -11,7 +103,6 @@ class DatabaseManager:
         and triggers table initialization and schema migration.
         """
         self.db_path = db_path
-        # Create parent directory if needed
         db_dir = os.path.dirname(self.db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
@@ -22,7 +113,6 @@ class DatabaseManager:
         Establishes a connection to the SQLite database.
         Enables foreign key constraints and sets sqlite3.Row row factory for column access.
         """
-        # Enable foreign keys and autocommit/concurrency tuning for SQLite
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -33,14 +123,13 @@ class DatabaseManager:
         """
         Initializes the database schema by creating presence_state and events_log tables.
         Also inserts initial default state row if not already present, enables WAL mode,
-        creates query indexes, and applies automatic schema migrations (telemetry columns
-        and expanded event_type CHECK constraints for PORCH_VISIT / INFERRED_ENTER).
+        creates query indexes, and applies automatic schema migrations (telemetry, media,
+        transition, trajectory columns, and expanded event_type CHECK constraints).
         """
         conn = self.get_connection()
         try:
             conn.execute("PRAGMA journal_mode = WAL;")
             with conn:
-                # Table 1: presence_state (Single row table)
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS presence_state (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -49,14 +138,12 @@ class DatabaseManager:
                         last_updated DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                     );
                 """)
-                
-                # Ensure the single row exists
+
                 conn.execute("""
                     INSERT OR IGNORE INTO presence_state (id, is_someone_home, current_occupancy)
                     VALUES (1, 0, 0);
                 """)
 
-                # Table 2: events_log
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS events_log (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,11 +155,19 @@ class DatabaseManager:
                         session_id TEXT,
                         luminance REAL,
                         blur_metric REAL,
-                        roi_luminance REAL
+                        roi_luminance REAL,
+                        clip_path TEXT,
+                        occupancy_before INTEGER,
+                        occupancy_after INTEGER,
+                        reason TEXT,
+                        frame_width INTEGER,
+                        frame_height INTEGER,
+                        first_point TEXT,
+                        last_point TEXT,
+                        trajectory TEXT
                     );
                 """)
 
-                # Schema migration check: rebuild table if legacy CHECK constraint lacks PORCH_VISIT / INFERRED_ENTER
                 sql_row = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name='events_log';"
                 ).fetchone()
@@ -93,12 +188,23 @@ class DatabaseManager:
                             session_id TEXT,
                             luminance REAL,
                             blur_metric REAL,
-                            roi_luminance REAL
+                            roi_luminance REAL,
+                            clip_path TEXT,
+                            occupancy_before INTEGER,
+                            occupancy_after INTEGER,
+                            reason TEXT,
+                            frame_width INTEGER,
+                            frame_height INTEGER,
+                            first_point TEXT,
+                            last_point TEXT,
+                            trajectory TEXT
                         );
                     """)
                     target_cols = [
                         "id", "event_type", "tracker_id", "confidence", "timestamp",
-                        "snapshot_path", "session_id", "luminance", "blur_metric", "roi_luminance"
+                        "snapshot_path", "session_id", "luminance", "blur_metric", "roi_luminance",
+                        "clip_path", "occupancy_before", "occupancy_after", "reason",
+                        "frame_width", "frame_height", "first_point", "last_point", "trajectory",
                     ]
                     select_exprs = [col if col in existing_cols else f"NULL AS {col}" for col in target_cols]
                     conn.execute(
@@ -108,12 +214,9 @@ class DatabaseManager:
                     conn.execute("DROP TABLE events_log;")
                     conn.execute("ALTER TABLE events_log_new RENAME TO events_log;")
                 else:
-                    if "luminance" not in existing_cols:
-                        conn.execute("ALTER TABLE events_log ADD COLUMN luminance REAL;")
-                    if "blur_metric" not in existing_cols:
-                        conn.execute("ALTER TABLE events_log ADD COLUMN blur_metric REAL;")
-                    if "roi_luminance" not in existing_cols:
-                        conn.execute("ALTER TABLE events_log ADD COLUMN roi_luminance REAL;")
+                    for col_name, col_type in _EXTRA_COLUMNS:
+                        if col_name not in existing_cols:
+                            conn.execute(f"ALTER TABLE events_log ADD COLUMN {col_name} {col_type};")
 
                 conn.execute("""
                     CREATE INDEX IF NOT EXISTS idx_events_log_timestamp
@@ -123,18 +226,17 @@ class DatabaseManager:
                     CREATE INDEX IF NOT EXISTS idx_events_log_session
                     ON events_log(session_id);
                 """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_events_log_event_type
+                    ON events_log(event_type);
+                """)
 
                 conn.commit()
         finally:
             conn.close()
 
     def get_current_state(self) -> PresenceState:
-        """
-        Fetches the current household presence state from the presence_state table.
-        
-        Returns:
-            PresenceState representing current occupancy count and home/away status.
-        """
+        """Fetches the current household presence state from the presence_state table."""
         conn = self.get_connection()
         try:
             cursor = conn.execute(
@@ -151,18 +253,31 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    def log_event(self, event_type: str, tracker_id: Optional[int] = None, 
-                  confidence: Optional[float] = None, snapshot_path: Optional[str] = None,
-                  session_id: Optional[str] = None, luminance: Optional[float] = None,
-                  blur_metric: Optional[float] = None, roi_luminance: Optional[float] = None,
-                  impute_missing_arrivals: bool = False) -> int:
+    def log_event(
+        self,
+        event_type: str,
+        tracker_id: Optional[int] = None,
+        confidence: Optional[float] = None,
+        snapshot_path: Optional[str] = None,
+        session_id: Optional[str] = None,
+        luminance: Optional[float] = None,
+        blur_metric: Optional[float] = None,
+        roi_luminance: Optional[float] = None,
+        impute_missing_arrivals: bool = False,
+        clip_path: Optional[str] = None,
+        reason: Optional[str] = None,
+        frame_width: Optional[int] = None,
+        frame_height: Optional[int] = None,
+        first_point: Optional[List[float]] = None,
+        last_point: Optional[List[float]] = None,
+        trajectory: Optional[List[List[float]]] = None,
+    ) -> int:
         """
         Logs an event to the database and atomically updates occupancy and presence status.
         PORCH_VISIT and INFERRED_ENTER do not alter occupancy directly.
         When event_type == 'LEAVE' and impute_missing_arrivals=True while occupancy is 0,
         an INFERRED_ENTER record is inserted first to maintain conservation of presence.
         """
-        # Convert any numpy integers/floats or other convertible types to standard python types
         if tracker_id is not None:
             tracker_id = int(tracker_id)
         if confidence is not None:
@@ -173,38 +288,66 @@ class DatabaseManager:
             blur_metric = float(blur_metric)
         if roi_luminance is not None:
             roi_luminance = float(roi_luminance)
-            
+        if frame_width is not None:
+            frame_width = int(frame_width)
+        if frame_height is not None:
+            frame_height = int(frame_height)
+
+        first_pt_json = _serialize_point(first_point)
+        last_pt_json = _serialize_point(last_point)
+        traj_json = _serialize_trajectory(trajectory)
+
         conn = self.get_connection()
         try:
             with conn:
                 now = datetime.now().isoformat()
 
-                # Impute missing arrival when leaving from empty state
-                if event_type == "LEAVE" and impute_missing_arrivals:
-                    occ_row = conn.execute(
-                        "SELECT current_occupancy FROM presence_state WHERE id = 1"
-                    ).fetchone()
-                    if occ_row and occ_row["current_occupancy"] == 0:
-                        conn.execute("""
-                            INSERT INTO events_log (event_type, tracker_id, confidence, timestamp, snapshot_path, session_id, luminance, blur_metric, roi_luminance)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, ("INFERRED_ENTER", None, None, now, None, session_id, luminance, blur_metric, roi_luminance))
-                
-                # Determine change in occupancy
-                delta = 0
-                if event_type == "ENTER":
-                    delta = 1
-                elif event_type == "LEAVE":
+                occ_row = conn.execute(
+                    "SELECT current_occupancy FROM presence_state WHERE id = 1"
+                ).fetchone()
+                curr_occ = int(occ_row["current_occupancy"]) if occ_row else 0
+
+                if event_type == "LEAVE" and impute_missing_arrivals and curr_occ == 0:
+                    conn.execute("""
+                        INSERT INTO events_log (
+                            event_type, tracker_id, confidence, timestamp, snapshot_path,
+                            session_id, luminance, blur_metric, roi_luminance,
+                            occupancy_before, occupancy_after, reason
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        "INFERRED_ENTER", None, None, now, None,
+                        session_id, luminance, blur_metric, roi_luminance,
+                        0, 1, "Inferred from outbound leave at occupancy 0"
+                    ))
+                    occ_before = 1
                     delta = -1
-                    
-                # Log the event
+                    occ_after = 0
+                else:
+                    occ_before = curr_occ
+                    delta = 0
+                    if event_type == "ENTER":
+                        delta = 1
+                    elif event_type == "LEAVE":
+                        delta = -1
+                    occ_after = max(0, occ_before + delta)
+
                 cursor = conn.execute("""
-                    INSERT INTO events_log (event_type, tracker_id, confidence, timestamp, snapshot_path, session_id, luminance, blur_metric, roi_luminance)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (event_type, tracker_id, confidence, now, snapshot_path, session_id, luminance, blur_metric, roi_luminance))
+                    INSERT INTO events_log (
+                        event_type, tracker_id, confidence, timestamp, snapshot_path,
+                        session_id, luminance, blur_metric, roi_luminance,
+                        clip_path, occupancy_before, occupancy_after, reason,
+                        frame_width, frame_height, first_point, last_point, trajectory
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    event_type, tracker_id, confidence, now, snapshot_path,
+                    session_id, luminance, blur_metric, roi_luminance,
+                    clip_path, occ_before, occ_after, reason,
+                    frame_width, frame_height, first_pt_json, last_pt_json, traj_json
+                ))
                 event_id = cursor.lastrowid
-                
-                # Update state atomically only when occupancy changes (preserve last_updated on PORCH_VISIT)
+
                 if delta != 0:
                     conn.execute("""
                         UPDATE presence_state
@@ -213,73 +356,262 @@ class DatabaseManager:
                             last_updated = ?
                         WHERE id = 1
                     """, (delta, delta, now))
-                
+
                 conn.commit()
                 return event_id
         finally:
             conn.close()
 
-    def force_reset_state(self, is_someone_home: bool, current_occupancy: int) -> int:
+    def update_event_clip_path(self, event_id: int, clip_path: Optional[str]) -> None:
+        """Associates a finalized diagnostic clip path with an existing event row."""
+        conn = self.get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE events_log SET clip_path = ? WHERE id = ?",
+                    (clip_path, int(event_id)),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+
+    def get_event_by_id(self, event_id: int) -> Optional[DatabaseEvent]:
+        """Retrieves a single event row by ID, or None if not found."""
+        conn = self.get_connection()
+        try:
+            row = conn.execute(
+                f"SELECT {_EVENTS_SELECT_COLS} FROM events_log WHERE id = ?",
+                (int(event_id),),
+            ).fetchone()
+            return _row_to_event(row) if row else None
+        finally:
+            conn.close()
+
+    def force_reset_state(
+        self,
+        is_someone_home: bool,
+        current_occupancy: int,
+        reason: Optional[str] = None,
+    ) -> int:
         """Forces a reset on state for reconciliation purposes and logs a FORCE_RESET event."""
+        occ = max(0, int(current_occupancy))
+        is_home = bool(is_someone_home)
+        if not is_home:
+            occ = 0
+        elif occ > 0:
+            is_home = True
+
         conn = self.get_connection()
         try:
             with conn:
                 now = datetime.now().isoformat()
-                
-                # Log the reset event
+                occ_row = conn.execute(
+                    "SELECT current_occupancy FROM presence_state WHERE id = 1"
+                ).fetchone()
+                occ_before = int(occ_row["current_occupancy"]) if occ_row else 0
+
                 cursor = conn.execute("""
-                    INSERT INTO events_log (event_type, tracker_id, confidence, timestamp, snapshot_path)
-                    VALUES (?, ?, ?, ?, ?)
-                """, ("FORCE_RESET", None, None, now, None))
+                    INSERT INTO events_log (
+                        event_type, tracker_id, confidence, timestamp, snapshot_path,
+                        occupancy_before, occupancy_after, reason
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, ("FORCE_RESET", None, None, now, None, occ_before, occ, reason))
                 event_id = cursor.lastrowid
-                
-                # Update state
+
                 conn.execute("""
                     UPDATE presence_state
                     SET is_someone_home = ?,
                         current_occupancy = ?,
                         last_updated = ?
                     WHERE id = 1
-                """, (1 if is_someone_home else 0, max(0, current_occupancy), now))
-                
+                """, (1 if is_home else 0, occ, now))
+
                 conn.commit()
                 return event_id
         finally:
             conn.close()
 
-    def get_recent_events(self, limit: int = 10) -> List[DatabaseEvent]:
+    def adjust_occupancy(
+        self,
+        delta: int,
+        reason: Optional[str] = None,
+    ) -> Tuple[int, PresenceState]:
         """
-        Retrieves a list of recent database event log entries, sorted newest first.
-
-        Args:
-            limit: The maximum number of entries to retrieve.
-
-        Returns:
-            List of DatabaseEvent objects.
+        Atomically adjusts current_occupancy by delta (clamped >= 0) using BEGIN IMMEDIATE
+        to prevent races between concurrent UI adjustments and pipeline events.
         """
         conn = self.get_connection()
+        conn.isolation_level = None
         try:
-            cursor = conn.execute("""
-                SELECT id, event_type, tracker_id, confidence, timestamp, snapshot_path, session_id, luminance, blur_metric, roi_luminance
+            now = datetime.now().isoformat()
+            effective_reason = reason if reason is not None else f"Manual adjustment ({delta:+d})"
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                occ_row = conn.execute(
+                    "SELECT current_occupancy FROM presence_state WHERE id = 1"
+                ).fetchone()
+                occ_before = int(occ_row["current_occupancy"]) if occ_row else 0
+                occ_after = max(0, occ_before + int(delta))
+                is_home = occ_after > 0
+
+                cursor = conn.execute("""
+                    INSERT INTO events_log (
+                        event_type, tracker_id, confidence, timestamp, snapshot_path,
+                        occupancy_before, occupancy_after, reason
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, ("FORCE_RESET", None, None, now, None, occ_before, occ_after, effective_reason))
+                event_id = cursor.lastrowid
+
+                conn.execute("""
+                    UPDATE presence_state
+                    SET is_someone_home = ?,
+                        current_occupancy = ?,
+                        last_updated = ?
+                    WHERE id = 1
+                """, (1 if is_home else 0, occ_after, now))
+
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            return event_id, PresenceState(
+                is_someone_home=is_home,
+                current_occupancy=occ_after,
+                last_updated=now,
+            )
+        finally:
+            conn.close()
+
+    def get_recent_events(self, limit: int = 10) -> List[DatabaseEvent]:
+        """Retrieves a list of recent database event log entries, sorted newest first."""
+        conn = self.get_connection()
+        try:
+            cursor = conn.execute(f"""
+                SELECT {_EVENTS_SELECT_COLS}
                 FROM events_log
                 ORDER BY timestamp DESC, id DESC
                 LIMIT ?
             """, (limit,))
-            rows = cursor.fetchall()
-            return [
-                DatabaseEvent(
-                    id=row["id"],
-                    event_type=row["event_type"],
-                    tracker_id=row["tracker_id"],
-                    confidence=row["confidence"],
-                    timestamp=row["timestamp"],
-                    snapshot_path=row["snapshot_path"],
-                    session_id=row["session_id"],
-                    luminance=row["luminance"],
-                    blur_metric=row["blur_metric"],
-                    roi_luminance=row["roi_luminance"]
-                )
-                for row in rows
-            ]
+            return [_row_to_event(row) for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+    def count_events(self) -> int:
+        """Returns the total count of rows in events_log."""
+        conn = self.get_connection()
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM events_log").fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+    def query_events(
+        self,
+        limit: int = 10,
+        offset: int = 0,
+        before_id: Optional[int] = None,
+        event_types: Optional[List[str]] = None,
+        session_id: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        low_light_only: bool = False,
+        low_light_threshold: float = 50.0,
+    ) -> Tuple[List[DatabaseEvent], int]:
+        """
+        Queries events_log with optional filtering, offset, and cursor pagination.
+        Returns (events, total_matching_before_cursor_and_pagination).
+        """
+        clauses: List[str] = []
+        params: List[Any] = []
+
+        if event_types:
+            placeholders = ", ".join(["?"] * len(event_types))
+            clauses.append(f"event_type IN ({placeholders})")
+            params.extend(event_types)
+
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+
+        if since is not None:
+            clauses.append("timestamp >= ?")
+            params.append(_normalize_iso_for_query(since))
+
+        if until is not None:
+            clauses.append("timestamp <= ?")
+            params.append(_normalize_iso_for_query(until))
+
+        if low_light_only:
+            clauses.append("COALESCE(roi_luminance, luminance) IS NOT NULL AND COALESCE(roi_luminance, luminance) < ?")
+            params.append(float(low_light_threshold))
+
+        base_where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        query_clauses = list(clauses)
+        query_params = list(params)
+        if before_id is not None:
+            query_clauses.append("id < ?")
+            query_params.append(int(before_id))
+        query_where = f"WHERE {' AND '.join(query_clauses)}" if query_clauses else ""
+
+        conn = self.get_connection()
+        try:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) FROM events_log {base_where}",
+                params,
+            ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+
+            rows = conn.execute(
+                f"""
+                SELECT {_EVENTS_SELECT_COLS}
+                FROM events_log
+                {query_where}
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*query_params, int(limit), int(offset)],
+            ).fetchall()
+            return [_row_to_event(row) for row in rows], total
+        finally:
+            conn.close()
+
+    def get_events_in_window(
+        self,
+        since_iso: str,
+        until_iso: str,
+    ) -> Tuple[List[DatabaseEvent], Optional[DatabaseEvent]]:
+        """
+        Returns all events inside [since_iso, until_iso] ordered ascending,
+        plus the single latest event strictly before since_iso (if any).
+        """
+        since_norm = _normalize_iso_for_query(since_iso)
+        until_norm = _normalize_iso_for_query(until_iso)
+        conn = self.get_connection()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT {_EVENTS_SELECT_COLS}
+                FROM events_log
+                WHERE timestamp >= ? AND timestamp <= ?
+                ORDER BY timestamp ASC, id ASC
+                """,
+                (since_norm, until_norm),
+            ).fetchall()
+
+            prior_row = conn.execute(
+                f"""
+                SELECT {_EVENTS_SELECT_COLS}
+                FROM events_log
+                WHERE timestamp < ?
+                ORDER BY timestamp DESC, id DESC
+                LIMIT 1
+                """,
+                (since_norm,),
+            ).fetchone()
+
+            return [_row_to_event(r) for r in rows], (_row_to_event(prior_row) if prior_row else None)
         finally:
             conn.close()

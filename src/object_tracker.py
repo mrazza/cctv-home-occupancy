@@ -592,6 +592,83 @@ with_reid: false
         moving_inward = (max_dist - last_dist) <= max(25.0, 0.04 * w)
         return progress >= min_progress_px and near_edge and moving_inward
 
+    @staticmethod
+    def _append_meta_trajectory(meta: Dict[str, Any], pt: Tuple[float, float], max_points: int = 50) -> None:
+        traj = meta.setdefault("trajectory", [])
+        traj.append([float(pt[0]), float(pt[1])])
+        if len(traj) > max_points:
+            # Preserve first point and most recent point while decimating older interior points
+            head = traj[0]
+            tail = traj[-1]
+            interior = traj[1:-1]
+            step = max(1, len(interior) // (max_points - 2))
+            reduced = interior[::step]
+            if len(reduced) > max_points - 2:
+                reduced = reduced[-(max_points - 2):]
+            meta["trajectory"] = [head, *reduced, tail]
+
+    def _build_event_trajectory_fields(
+        self,
+        tid: int,
+        w: int,
+        h: int,
+        fallback_point: Optional[Tuple[float, float]] = None,
+    ) -> Dict[str, Any]:
+        meta = self.track_meta.get(tid, {})
+        raw_traj = meta.get("trajectory")
+        if isinstance(raw_traj, list) and raw_traj:
+            traj = [[float(p[0]), float(p[1])] for p in raw_traj]
+        else:
+            hist = self.track_histories.get(tid, [])
+            traj = [[float(p[0]), float(p[1])] for p in hist]
+            if fallback_point is not None:
+                fp_list = [float(fallback_point[0]), float(fallback_point[1])]
+                if not traj or traj[-1] != fp_list:
+                    traj.append(fp_list)
+        first_pt = meta.get("first_point")
+        first_list = [float(first_pt[0]), float(first_pt[1])] if first_pt is not None else (list(traj[0]) if traj else None)
+        last_list = list(traj[-1]) if traj else (
+            [float(fallback_point[0]), float(fallback_point[1])] if fallback_point is not None else None
+        )
+        return {
+            "frame_width": int(w),
+            "frame_height": int(h),
+            "first_point": first_list,
+            "last_point": last_list,
+            "trajectory": traj if traj else None,
+        }
+
+    def _classify_near_miss_reason(
+        self,
+        meta: Dict[str, Any],
+        last_side: int,
+        zone_history: List[int],
+    ) -> str:
+        """Maps an expired unmatched track's metadata to a standardized rejection reason."""
+        if meta.get("cooldown_suppressed"):
+            return "cooldown_suppressed"
+        if meta.get("too_few_frames_suppressed") or meta.get("frames_seen", 0) < self.min_track_frames:
+            return "too_few_frames"
+        high_thresh = self.track_high_thresh if self.track_high_thresh is not None else max(self.conf, 0.20)
+        if meta.get("max_conf", 0.0) < high_thresh:
+            return "low_confidence"
+        origin = meta.get("origin_zone", last_side)
+        if self.crossing_mode == "doorway_corridor":
+            if origin == -1 and 1 not in zone_history:
+                return "never_reached_doorway"
+            if origin == 1 and -1 not in zone_history:
+                return "never_reached_approach"
+            if last_side == 0:
+                return "timeout_in_threshold"
+            if origin == last_side:
+                return "exited_same_side"
+        else:
+            if last_side == 0:
+                return "timeout_in_threshold"
+            if origin == last_side:
+                return "exited_same_side"
+        return "unknown"
+
     def _finalize_expired_corridor_track(
         self,
         tid: int,
@@ -600,12 +677,14 @@ with_reid: false
     ) -> Optional[CrossingEvent]:
         """Handles doorway_corridor pending_enter / edge_vanish confirmation on track expiry."""
         meta = self.track_meta.get(tid, {})
+        h = self._last_frame_shape[0]
         if meta.get("pending_enter") and not meta.get("emitted_enter"):
             meta["pending_enter"] = False
             meta["emitted_enter"] = True
             self.track_events_triggered.setdefault(tid, set()).add("ENTER")
             snap_path = self._save_best_snapshot_or_crop(tid, "ENTER")
             best_conf = self.track_best_snapshots[tid][0] if tid in self.track_best_snapshots else meta.get("max_conf", 0.0)
+            traj_fields = self._build_event_trajectory_fields(tid, w, h)
             logger.info(
                 f"Tracker {tid} confirmed ENTER (reason=doorway_vanish, frames={meta.get('frames_seen', 0)}, conf={best_conf:.2f})"
             )
@@ -615,6 +694,7 @@ with_reid: false
                 confidence=float(best_conf),
                 snapshot_path=snap_path,
                 reason="doorway_vanish",
+                **traj_fields,
             )
 
         if self._should_infer_edge_vanish_enter(meta, dead_zone_half_px, w):
@@ -622,6 +702,7 @@ with_reid: false
             self.track_events_triggered.setdefault(tid, set()).add("ENTER")
             snap_path = self._save_best_snapshot_or_crop(tid, "ENTER")
             best_conf = self.track_best_snapshots[tid][0] if tid in self.track_best_snapshots else meta.get("max_conf", 0.0)
+            traj_fields = self._build_event_trajectory_fields(tid, w, h)
             logger.info(
                 f"Tracker {tid} confirmed ENTER (reason=edge_vanish, frames={meta.get('frames_seen', 0)}, conf={best_conf:.2f})"
             )
@@ -631,6 +712,7 @@ with_reid: false
                 confidence=float(best_conf),
                 snapshot_path=snap_path,
                 reason="edge_vanish",
+                **traj_fields,
             )
 
         return None
@@ -774,6 +856,9 @@ with_reid: false
                     meta = dict(stitched_from.get("meta", {}))
                     meta["frames_seen"] = meta.get("frames_seen", 0)
                     meta["stitched"] = True
+                    meta["trajectory"] = list(meta.get("trajectory", []))
+                    meta.setdefault("cooldown_suppressed", False)
+                    meta.setdefault("too_few_frames_suppressed", False)
                     self.track_meta[tracker_id] = meta
                     if old_snap is not None:
                         self.track_best_snapshots[tracker_id] = old_snap
@@ -801,6 +886,9 @@ with_reid: false
                         "emitted_enter": False,
                         "emitted_leave": False,
                         "return_frames": 0,
+                        "trajectory": [],
+                        "cooldown_suppressed": False,
+                        "too_few_frames_suppressed": False,
                     }
                     side_label = {1: "INSIDE (+1)", -1: "OUTSIDE (-1)", 0: "THRESHOLD (0)"}.get(init_side, str(init_side))
                     logger.debug(
@@ -813,6 +901,7 @@ with_reid: false
             meta["last_signed_dist"] = signed_dist
             meta["max_signed_dist"] = max(meta.get("max_signed_dist", signed_dist), signed_dist)
             meta["max_conf"] = max(meta.get("max_conf", 0.0), conf)
+            self._append_meta_trajectory(meta, curr_point)
             self._update_best_snapshot(tracker_id, conf, frame, bbox_int)
 
             # Update zone history
@@ -834,7 +923,9 @@ with_reid: false
                 if confirmed_side == -1 and current_zone == 1:
                     if enough_frames:
                         self.track_confirmed_sides[tracker_id] = 1
-                        if can_emit and not meta.get("pending_enter"):
+                        if not can_emit:
+                            meta["cooldown_suppressed"] = True
+                        elif not meta.get("pending_enter"):
                             if self.porch_visit_enabled:
                                 meta["pending_enter"] = True
                                 meta["return_frames"] = 0
@@ -847,6 +938,8 @@ with_reid: false
                                 meta["emitted_enter"] = True
                                 self.track_events_triggered[tracker_id].add("ENTER")
                                 self.track_last_event_frame[tracker_id] = self.frame_count
+                    else:
+                        meta["too_few_frames_suppressed"] = True
                 elif confirmed_side == 1 and current_zone == -1:
                     if meta.get("pending_enter"):
                         meta["return_frames"] = meta.get("return_frames", 0) + 1
@@ -873,6 +966,10 @@ with_reid: false
                                 logger.info(
                                     f"Tracker {tracker_id} crossed corridor: DOORWAY (+1) -> APPROACH (-1) (LEAVE, reason={event_reason})"
                                 )
+                            else:
+                                meta["cooldown_suppressed"] = True
+                        else:
+                            meta["too_few_frames_suppressed"] = True
                 elif confirmed_side == 0 and current_zone != 0:
                     # Handle threshold emergence for doorway_corridor
                     if enough_frames:
@@ -882,18 +979,22 @@ with_reid: false
                             and self.doorway_emergence_enabled
                             and meta.get("origin_zone") == 0
                             and not meta.get("emitted_leave")
-                            and can_emit
                         ):
-                            first_pt = meta.get("first_point", curr_point)
-                            if (self._get_signed_distance(A, B, first_pt) - signed_dist) >= max(10.0, 0.03 * w):
-                                event_type = "LEAVE"
-                                event_reason = "threshold_emergence"
-                                meta["emitted_leave"] = True
-                                self.track_events_triggered[tracker_id].add("LEAVE")
-                                self.track_last_event_frame[tracker_id] = self.frame_count
-                                logger.info(
-                                    f"Tracker {tracker_id} resolved THRESHOLD -> APPROACH (LEAVE, reason=threshold_emergence)"
-                                )
+                            if not can_emit:
+                                meta["cooldown_suppressed"] = True
+                            else:
+                                first_pt = meta.get("first_point", curr_point)
+                                if (self._get_signed_distance(A, B, first_pt) - signed_dist) >= max(10.0, 0.03 * w):
+                                    event_type = "LEAVE"
+                                    event_reason = "threshold_emergence"
+                                    meta["emitted_leave"] = True
+                                    self.track_events_triggered[tracker_id].add("LEAVE")
+                                    self.track_last_event_frame[tracker_id] = self.frame_count
+                                    logger.info(
+                                        f"Tracker {tracker_id} resolved THRESHOLD -> APPROACH (LEAVE, reason=threshold_emergence)"
+                                    )
+                    else:
+                        meta["too_few_frames_suppressed"] = True
                 else:
                     if meta.get("pending_enter") and current_zone == 1:
                         meta["return_frames"] = 0
@@ -904,27 +1005,37 @@ with_reid: false
                 if confirmed_side == -1 and current_zone == 1:
                     if enough_frames:
                         self.track_confirmed_sides[tracker_id] = 1
-                        if in_bounds and can_emit:
-                            event_type = "ENTER"
-                            event_reason = "dual_zone_cross"
-                            self.track_events_triggered[tracker_id].add("ENTER")
-                            self.track_last_event_frame[tracker_id] = self.frame_count
-                            logger.info(
-                                f"Tracker {tracker_id} crossed dual-zone: OUTSIDE (-1) -> INSIDE (+1) (ENTER), "
-                                f"signed_dist: {signed_dist:.1f}, dead_zone_half: {dead_zone_half_px:.1f}"
-                            )
+                        if in_bounds:
+                            if can_emit:
+                                event_type = "ENTER"
+                                event_reason = "dual_zone_cross"
+                                self.track_events_triggered[tracker_id].add("ENTER")
+                                self.track_last_event_frame[tracker_id] = self.frame_count
+                                logger.info(
+                                    f"Tracker {tracker_id} crossed dual-zone: OUTSIDE (-1) -> INSIDE (+1) (ENTER), "
+                                    f"signed_dist: {signed_dist:.1f}, dead_zone_half: {dead_zone_half_px:.1f}"
+                                )
+                            else:
+                                meta["cooldown_suppressed"] = True
+                    else:
+                        meta["too_few_frames_suppressed"] = True
                 elif confirmed_side == 1 and current_zone == -1:
                     if enough_frames:
                         self.track_confirmed_sides[tracker_id] = -1
-                        if in_bounds and can_emit:
-                            event_type = "LEAVE"
-                            event_reason = "dual_zone_cross"
-                            self.track_events_triggered[tracker_id].add("LEAVE")
-                            self.track_last_event_frame[tracker_id] = self.frame_count
-                            logger.info(
-                                f"Tracker {tracker_id} crossed dual-zone: INSIDE (+1) -> OUTSIDE (-1) (LEAVE), "
-                                f"signed_dist: {signed_dist:.1f}, dead_zone_half: {dead_zone_half_px:.1f}"
-                            )
+                        if in_bounds:
+                            if can_emit:
+                                event_type = "LEAVE"
+                                event_reason = "dual_zone_cross"
+                                self.track_events_triggered[tracker_id].add("LEAVE")
+                                self.track_last_event_frame[tracker_id] = self.frame_count
+                                logger.info(
+                                    f"Tracker {tracker_id} crossed dual-zone: INSIDE (+1) -> OUTSIDE (-1) (LEAVE), "
+                                    f"signed_dist: {signed_dist:.1f}, dead_zone_half: {dead_zone_half_px:.1f}"
+                                )
+                            else:
+                                meta["cooldown_suppressed"] = True
+                    else:
+                        meta["too_few_frames_suppressed"] = True
                 elif confirmed_side == 0:
                     if current_zone != 0:
                         self.track_confirmed_sides[tracker_id] = current_zone
@@ -940,12 +1051,14 @@ with_reid: false
                     )
                 else:
                     snapshot_path = self.save_crop(frame, bbox_int, tracker_id, event_type)
+                traj_fields = self._build_event_trajectory_fields(tracker_id, w, h, fallback_point=curr_point)
                 events.append(CrossingEvent(
                     event_type=event_type,
                     tracker_id=int(tracker_id),
                     confidence=float(conf),
                     snapshot_path=snapshot_path,
                     reason=event_reason,
+                    **traj_fields,
                 ))
 
             # Append current point to history and limit size to last 10 points
@@ -985,17 +1098,26 @@ with_reid: false
                     ev_triggered = self.track_events_triggered.get(tid, set())
 
             if not ev_triggered and meta.get("frames_seen", 0) >= self.near_miss_min_frames:
+                zone_hist = list(self.track_zone_history.get(tid, []))
+                raw_traj = meta.get("trajectory")
+                traj_out = (
+                    [[float(p[0]), float(p[1])] for p in raw_traj]
+                    if isinstance(raw_traj, list) and raw_traj
+                    else [[float(p[0]), float(p[1])] for p in hist]
+                )
+                first_pt = meta.get("first_point", last_pt)
                 self.latest_near_misses.append({
                     "tracker_id": int(tid),
                     "frames_seen": int(meta.get("frames_seen", 0)),
                     "origin_zone": int(meta.get("origin_zone", last_side)),
                     "last_side": int(last_side),
                     "max_conf": float(meta.get("max_conf", 0.0)),
-                    "first_point": meta.get("first_point", last_pt),
-                    "last_point": last_pt,
-                    "trajectory": [[float(p[0]), float(p[1])] for p in hist],
+                    "first_point": [float(first_pt[0]), float(first_pt[1])],
+                    "last_point": [float(last_pt[0]), float(last_pt[1])],
+                    "trajectory": traj_out,
                     "frame_width": int(w),
                     "frame_height": int(h),
+                    "rejection_reason": self._classify_near_miss_reason(meta, last_side, zone_hist),
                 })
 
             logger.debug(

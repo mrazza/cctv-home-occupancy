@@ -40,6 +40,8 @@ def reset_frame_registry():
         FrameRegistry._last_frame = None
         FrameRegistry._last_timestamp = 0.0
         FrameRegistry._last_timestamp_iso = None
+        FrameRegistry._frame_seq = 0
+        FrameRegistry._frame_shape = None
     yield
 
 @pytest.fixture(autouse=True)
