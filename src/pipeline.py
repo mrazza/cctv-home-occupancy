@@ -411,7 +411,7 @@ class PipelineOrchestrator:
         
         # Start continuous reader immediately if in continuous mode
         if CONFIG.trigger_mode == "continuous":
-            self.reader = ThreadedVideoReader(rtsp_url).start()
+            self.reader = ThreadedVideoReader(rtsp_url, fps_estimate=self.fps_limit).start()
             
         self.running = True
         delay = 1.0 / self.fps_limit
@@ -427,7 +427,7 @@ class PipelineOrchestrator:
                     if time.time() < self.active_until:
                         if self.reader is None or not self.reader.running:
                             logger.info("Trigger window active. Lazily starting ThreadedVideoReader...")
-                            self.reader = ThreadedVideoReader(rtsp_url).start()
+                            self.reader = ThreadedVideoReader(rtsp_url, fps_estimate=self.fps_limit).start()
                     else:
                         is_active = False
                         # Trigger window expired. Check if YOLO is still actively tracking something
@@ -439,7 +439,7 @@ class PipelineOrchestrator:
                             is_active = True
                             if self.reader is None or not self.reader.running:
                                 logger.info("Active tracks found. Lazily starting ThreadedVideoReader...")
-                                self.reader = ThreadedVideoReader(rtsp_url).start()
+                                self.reader = ThreadedVideoReader(rtsp_url, fps_estimate=self.fps_limit).start()
                         elif self.reader is not None:
                             logger.info("Trigger window expired and no active tracks. Stopping ThreadedVideoReader to release RTSP quota...")
                             self.reader.stop()

@@ -59,7 +59,13 @@ class CameraConfig(BaseModel):
     # Diagnostic Video Clip Settings
     diagnostic_clip_enabled: bool = Field(default=False, description="Whether to save diagnostic video clips of crossing events")
     diagnostic_clip_dir: str = Field(default="diagnostics/clips", description="Directory path where diagnostic video clips are stored")
-    diagnostic_clip_duration: int = Field(default=5, description="Duration in seconds for pre-event diagnostic video clips")
+    diagnostic_clip_duration: int = Field(
+        default=5,
+        description="Duration in seconds for pre-event diagnostic video clips. "
+                    "The rolling clip buffer stores uncompressed BGR frames at fps_limit "
+                    "(~1.2 MB/frame at 480p, ~6.2 MB/frame at 1080p), so higher resolutions "
+                    "or longer durations increase RAM usage proportionally.",
+    )
     diagnostic_clip_post_seconds: float = Field(default=0.0, description="Extra seconds to record after an event fires")
     diagnostic_clip_low_light_only: bool = Field(default=True, description="Only record diagnostic video clips during low-light conditions")
     near_miss_clip_enabled: bool = Field(default=False, description="Whether to record clips of tracks in the ROI that expire without an event")

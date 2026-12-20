@@ -588,3 +588,96 @@ def test_get_near_miss_file_security_and_serving(tmp_path, monkeypatch):
     assert resp_mp4.status_code == 200
     assert resp_mp4.headers["content-type"] == "video/mp4"
     assert resp_mp4.content == b"fake nm mp4"
+
+
+def test_serve_web_video_unique_temp_files_and_cleanup(tmp_path, monkeypatch):
+    """Concurrent transcodes use distinct temp files and clean them up on ffmpeg failure."""
+    import concurrent.futures
+    import threading
+    import time
+    from src.api import _serve_web_video
+
+    clip_dir = tmp_path / "clips"
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    src_clip = clip_dir / "race_test.mp4"
+    src_clip.write_bytes(b"raw mp4")
+
+    recorded_tmps = []
+    rec_lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def fake_run_ok(cmd, stdout=None, stderr=None):
+        out_path = cmd[-1]
+        with rec_lock:
+            recorded_tmps.append(out_path)
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+        with open(out_path, "wb") as f:
+            f.write(b"h264 bytes")
+        res = MagicMock()
+        res.returncode = 0
+        return res
+
+    monkeypatch.setattr("src.api.subprocess.run", fake_run_ok)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_serve_web_video, str(src_clip), str(clip_dir)) for _ in range(2)]
+        resps = [f.result() for f in futs]
+
+    assert len(resps) == 2
+    assert len(recorded_tmps) == 2
+    assert recorded_tmps[0] != recorded_tmps[1]
+    assert not any(os.path.exists(p) for p in recorded_tmps)
+
+    # Failure path: ffmpeg returns non-zero -> temp file must be removed
+    fail_clip = clip_dir / "fail_test.mp4"
+    fail_clip.write_bytes(b"raw fail")
+    fail_tmps = []
+
+    def fake_run_fail(cmd, stdout=None, stderr=None):
+        out_path = cmd[-1]
+        fail_tmps.append(out_path)
+        with open(out_path, "wb") as f:
+            f.write(b"partial")
+        res = MagicMock()
+        res.returncode = 1
+        return res
+
+    monkeypatch.setattr("src.api.subprocess.run", fake_run_fail)
+    resp_fail = _serve_web_video(str(fail_clip), str(clip_dir))
+    assert resp_fail.path == str(fail_clip)
+    assert len(fail_tmps) == 1
+    assert not os.path.exists(fail_tmps[0])
+    # Give a moment in case of filesystem quirks; verify no leftover .tmp.mp4 files remain
+    time.sleep(0.01)
+    cache_dir = clip_dir / ".web_cache"
+    assert [p for p in cache_dir.iterdir() if p.name.endswith(".tmp.mp4")] == []
+
+
+def test_get_clip_allowlist_and_microsecondless_date_scope(tmp_path, monkeypatch):
+    """GET /clip rejects dotfiles/non-video extensions and keeps date scope when microseconds are omitted."""
+    from src.config import CONFIG
+
+    clip_dir = tmp_path / "clips"
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    (clip_dir / ".hidden.mp4").write_bytes(b"hidden")
+    (clip_dir / "notes.txt").write_text("text")
+    (clip_dir / "meta.json").write_text("{}")
+    old_clip = clip_dir / "porch_visit_id12_20261218_123456_111111.mp4"
+    old_clip.write_bytes(b"old date clip")
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", str(clip_dir))
+
+    assert client.get("/clip/.hidden.mp4").status_code == 400
+    assert client.get("/clip/notes.txt").status_code == 400
+    assert client.get("/clip/meta.json").status_code == 400
+
+    # Different date with no microseconds must NOT match 20261218 clip
+    assert client.get("/clip/porch_visit_id12_20261219_123456.mp4").status_code == 404
+
+    # Same date with no microseconds matches the 20261219 clip
+    target_clip = clip_dir / "porch_visit_id12_20261219_123450_222222.mp4"
+    target_clip.write_bytes(b"target date clip")
+    resp = client.get("/clip/porch_visit_id12_20261219_123456.mp4")
+    assert resp.status_code == 200
+    assert resp.content == b"target date clip"

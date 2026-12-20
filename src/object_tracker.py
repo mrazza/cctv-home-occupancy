@@ -832,20 +832,21 @@ with_reid: false
                 can_emit = self._can_emit_event(tracker_id)
 
                 if confirmed_side == -1 and current_zone == 1:
-                    self.track_confirmed_sides[tracker_id] = 1
-                    if enough_frames and can_emit and not meta.get("pending_enter"):
-                        if self.porch_visit_enabled:
-                            meta["pending_enter"] = True
-                            meta["return_frames"] = 0
-                            logger.debug(
-                                f"Tracker {tracker_id} entered DOORWAY from APPROACH; holding pending_enter for porch_visit check."
-                            )
-                        else:
-                            event_type = "ENTER"
-                            event_reason = "corridor_cross"
-                            meta["emitted_enter"] = True
-                            self.track_events_triggered[tracker_id].add("ENTER")
-                            self.track_last_event_frame[tracker_id] = self.frame_count
+                    if enough_frames:
+                        self.track_confirmed_sides[tracker_id] = 1
+                        if can_emit and not meta.get("pending_enter"):
+                            if self.porch_visit_enabled:
+                                meta["pending_enter"] = True
+                                meta["return_frames"] = 0
+                                logger.debug(
+                                    f"Tracker {tracker_id} entered DOORWAY from APPROACH; holding pending_enter for porch_visit check."
+                                )
+                            else:
+                                event_type = "ENTER"
+                                event_reason = "corridor_cross"
+                                meta["emitted_enter"] = True
+                                self.track_events_triggered[tracker_id].add("ENTER")
+                                self.track_last_event_frame[tracker_id] = self.frame_count
                 elif confirmed_side == 1 and current_zone == -1:
                     if meta.get("pending_enter"):
                         meta["return_frames"] = meta.get("return_frames", 0) + 1
@@ -861,66 +862,69 @@ with_reid: false
                                 f"Tracker {tracker_id} classified as PORCH_VISIT (APPROACH -> DOORWAY -> APPROACH turnaround)"
                             )
                     else:
-                        self.track_confirmed_sides[tracker_id] = -1
-                        if enough_frames and can_emit:
-                            event_type = "LEAVE"
-                            event_reason = "doorway_emergence" if meta.get("origin_zone") in (0, 1) else "corridor_cross"
-                            meta["emitted_leave"] = True
-                            self.track_events_triggered[tracker_id].add("LEAVE")
-                            self.track_last_event_frame[tracker_id] = self.frame_count
-                            logger.info(
-                                f"Tracker {tracker_id} crossed corridor: DOORWAY (+1) -> APPROACH (-1) (LEAVE, reason={event_reason})"
-                            )
+                        if enough_frames:
+                            self.track_confirmed_sides[tracker_id] = -1
+                            if can_emit:
+                                event_type = "LEAVE"
+                                event_reason = "doorway_emergence" if meta.get("origin_zone") in (0, 1) else "corridor_cross"
+                                meta["emitted_leave"] = True
+                                self.track_events_triggered[tracker_id].add("LEAVE")
+                                self.track_last_event_frame[tracker_id] = self.frame_count
+                                logger.info(
+                                    f"Tracker {tracker_id} crossed corridor: DOORWAY (+1) -> APPROACH (-1) (LEAVE, reason={event_reason})"
+                                )
                 elif confirmed_side == 0 and current_zone != 0:
                     # Handle threshold emergence for doorway_corridor
-                    self.track_confirmed_sides[tracker_id] = current_zone
-                    if (
-                        current_zone == -1
-                        and self.doorway_emergence_enabled
-                        and meta.get("origin_zone") == 0
-                        and not meta.get("emitted_leave")
-                        and enough_frames
-                        and can_emit
-                    ):
-                        hist = self.track_histories[tracker_id]
-                        first_pt = meta.get("first_point", curr_point)
-                        if (self._get_signed_distance(A, B, first_pt) - signed_dist) >= max(10.0, 0.03 * w):
-                            event_type = "LEAVE"
-                            event_reason = "threshold_emergence"
-                            meta["emitted_leave"] = True
-                            self.track_events_triggered[tracker_id].add("LEAVE")
-                            self.track_last_event_frame[tracker_id] = self.frame_count
-                            logger.info(
-                                f"Tracker {tracker_id} resolved THRESHOLD -> APPROACH (LEAVE, reason=threshold_emergence)"
-                            )
+                    if enough_frames:
+                        self.track_confirmed_sides[tracker_id] = current_zone
+                        if (
+                            current_zone == -1
+                            and self.doorway_emergence_enabled
+                            and meta.get("origin_zone") == 0
+                            and not meta.get("emitted_leave")
+                            and can_emit
+                        ):
+                            first_pt = meta.get("first_point", curr_point)
+                            if (self._get_signed_distance(A, B, first_pt) - signed_dist) >= max(10.0, 0.03 * w):
+                                event_type = "LEAVE"
+                                event_reason = "threshold_emergence"
+                                meta["emitted_leave"] = True
+                                self.track_events_triggered[tracker_id].add("LEAVE")
+                                self.track_last_event_frame[tracker_id] = self.frame_count
+                                logger.info(
+                                    f"Tracker {tracker_id} resolved THRESHOLD -> APPROACH (LEAVE, reason=threshold_emergence)"
+                                )
                 else:
                     if meta.get("pending_enter") and current_zone == 1:
                         meta["return_frames"] = 0
             else:
                 # Dual-Zone State Machine transitions:
-                can_emit = self._can_emit_event(tracker_id) and meta["frames_seen"] >= self.min_track_frames
+                enough_frames = meta["frames_seen"] >= self.min_track_frames
+                can_emit = self._can_emit_event(tracker_id)
                 if confirmed_side == -1 and current_zone == 1:
-                    self.track_confirmed_sides[tracker_id] = 1
-                    if in_bounds and can_emit:
-                        event_type = "ENTER"
-                        event_reason = "dual_zone_cross"
-                        self.track_events_triggered[tracker_id].add("ENTER")
-                        self.track_last_event_frame[tracker_id] = self.frame_count
-                        logger.info(
-                            f"Tracker {tracker_id} crossed dual-zone: OUTSIDE (-1) -> INSIDE (+1) (ENTER), "
-                            f"signed_dist: {signed_dist:.1f}, dead_zone_half: {dead_zone_half_px:.1f}"
-                        )
+                    if enough_frames:
+                        self.track_confirmed_sides[tracker_id] = 1
+                        if in_bounds and can_emit:
+                            event_type = "ENTER"
+                            event_reason = "dual_zone_cross"
+                            self.track_events_triggered[tracker_id].add("ENTER")
+                            self.track_last_event_frame[tracker_id] = self.frame_count
+                            logger.info(
+                                f"Tracker {tracker_id} crossed dual-zone: OUTSIDE (-1) -> INSIDE (+1) (ENTER), "
+                                f"signed_dist: {signed_dist:.1f}, dead_zone_half: {dead_zone_half_px:.1f}"
+                            )
                 elif confirmed_side == 1 and current_zone == -1:
-                    self.track_confirmed_sides[tracker_id] = -1
-                    if in_bounds and can_emit:
-                        event_type = "LEAVE"
-                        event_reason = "dual_zone_cross"
-                        self.track_events_triggered[tracker_id].add("LEAVE")
-                        self.track_last_event_frame[tracker_id] = self.frame_count
-                        logger.info(
-                            f"Tracker {tracker_id} crossed dual-zone: INSIDE (+1) -> OUTSIDE (-1) (LEAVE), "
-                            f"signed_dist: {signed_dist:.1f}, dead_zone_half: {dead_zone_half_px:.1f}"
-                        )
+                    if enough_frames:
+                        self.track_confirmed_sides[tracker_id] = -1
+                        if in_bounds and can_emit:
+                            event_type = "LEAVE"
+                            event_reason = "dual_zone_cross"
+                            self.track_events_triggered[tracker_id].add("LEAVE")
+                            self.track_last_event_frame[tracker_id] = self.frame_count
+                            logger.info(
+                                f"Tracker {tracker_id} crossed dual-zone: INSIDE (+1) -> OUTSIDE (-1) (LEAVE), "
+                                f"signed_dist: {signed_dist:.1f}, dead_zone_half: {dead_zone_half_px:.1f}"
+                            )
                 elif confirmed_side == 0:
                     if current_zone != 0:
                         self.track_confirmed_sides[tracker_id] = current_zone

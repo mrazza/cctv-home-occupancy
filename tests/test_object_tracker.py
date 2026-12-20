@@ -933,3 +933,118 @@ def test_bipartite_stitching_preserves_two_people_identities(temp_dir):
         # Person 1 started at y=20 (side -1 for A=(0,50)->B=(200,50)), Person 2 at y=80 (side +1)
         assert tracker.track_confirmed_sides[10] == -1
         assert tracker.track_confirmed_sides[20] == 1
+
+
+def test_corridor_min_track_frames_defers_side_update_porch_visit(temp_dir):
+    """Entering DOORWAY before min_track_frames must not swallow pending_enter or turn turnaround into LEAVE."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.7, 0.95), (0.7, 0.05)],
+            snapshot_dir=temp_dir,
+            crossing_mode="doorway_corridor",
+            approach_zone=[(0.3, 0.1), (0.68, 0.1), (0.68, 0.99), (0.3, 0.99)],
+            doorway_zone=[(0.70, 0.1), (0.99, 0.1), (0.99, 0.99), (0.70, 0.99)],
+            porch_visit_enabled=True,
+            tracker_point="centroid",
+            min_track_frames=3,
+        )
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+        # Frame 1: APPROACH (-1)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[45, 30, 55, 70]], [31], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[31] == -1
+
+        # Frame 2: enters DOORWAY (+1) before min_track_frames=3 -> side must remain -1
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[75, 30, 85, 70]], [31], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[31] == -1
+        assert not tracker.track_meta[31].get("pending_enter")
+
+        # Frame 3: stays in DOORWAY (+1), now frames_seen == 3 -> advances side & arms pending_enter
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[31] == 1
+        assert tracker.track_meta[31].get("pending_enter") is True
+
+        # Frames 4-5: returns to APPROACH -> emits PORCH_VISIT, NOT LEAVE
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[45, 30, 55, 70]], [31], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        events = tracker.process_frame(frame)
+        assert len(events) == 1
+        assert events[0].event_type == "PORCH_VISIT"
+        assert events[0].reason == "turnaround"
+
+
+def test_corridor_min_track_frames_defers_enter_without_porch_visit(temp_dir):
+    """With porch_visit disabled, entering DOORWAY before min_track_frames delays ENTER until min_track_frames."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.7, 0.95), (0.7, 0.05)],
+            snapshot_dir=temp_dir,
+            crossing_mode="doorway_corridor",
+            approach_zone=[(0.3, 0.1), (0.68, 0.1), (0.68, 0.99), (0.3, 0.99)],
+            doorway_zone=[(0.70, 0.1), (0.99, 0.1), (0.99, 0.99), (0.70, 0.99)],
+            porch_visit_enabled=False,
+            tracker_point="centroid",
+            min_track_frames=3,
+        )
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+        # Frame 1: APPROACH (-1)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[45, 30, 55, 70]], [32], [0.8]))]
+        assert tracker.process_frame(frame) == []
+
+        # Frame 2: DOORWAY (+1) before min_track_frames=3
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[75, 30, 85, 70]], [32], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[32] == -1
+
+        # Frame 3: stays in DOORWAY (+1) -> ENTER fires now
+        events = tracker.process_frame(frame)
+        assert len(events) == 1
+        assert events[0].event_type == "ENTER"
+        assert events[0].reason == "corridor_cross"
+
+
+def test_dual_zone_min_track_frames_defers_enter_and_leave(temp_dir):
+    """In dual_zone mode, crossing before min_track_frames defers confirmed side update and emits on frame N."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(
+            tripwire_line=[(0.5, 0.0), (0.5, 1.0)],
+            snapshot_dir=temp_dir,
+            crossing_mode="dual_zone",
+            dead_zone_width=0.05,
+            tracker_point="centroid",
+            min_track_frames=3,
+        )
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+        # ENTER: frame 1 on side -1 (x=70), frame 2 on side +1 (x=30), frame 3 on side +1 (x=30)
+        # Note: verify side sign with a vertical line [(0.5, 0.0) -> (0.5, 1.0)]:
+        # cross product (B-A)x(P-A) = (0, 100)x(Px-50, Py) = -100*(Px-50), so Px<50 is +1, Px>50 is -1.
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[65, 30, 75, 70]], [41], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[41] == -1
+
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[25, 30, 35, 70]], [41], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[41] == -1
+
+        events_enter = tracker.process_frame(frame)
+        assert len(events_enter) == 1
+        assert events_enter[0].event_type == "ENTER"
+        assert tracker.track_confirmed_sides[41] == 1
+
+        # LEAVE: track 42 starts on +1 (x=30), moves to -1 (x=70) on frame 2, stays -1 on frame 3
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[25, 30, 35, 70]], [42], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[42] == 1
+
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[65, 30, 75, 70]], [42], [0.8]))]
+        assert tracker.process_frame(frame) == []
+        assert tracker.track_confirmed_sides[42] == 1
+
+        events_leave = tracker.process_frame(frame)
+        assert len(events_leave) == 1
+        assert events_leave[0].event_type == "LEAVE"
+        assert tracker.track_confirmed_sides[42] == -1

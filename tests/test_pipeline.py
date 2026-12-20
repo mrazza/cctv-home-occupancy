@@ -971,3 +971,46 @@ def test_pipeline_near_miss_metadata_includes_frame_dimensions(db_manager, monke
         meta = json.load(f)
     assert meta["frame_width"] == 160
     assert meta["frame_height"] == 120
+
+
+def test_threaded_video_reader_throttles_frame_buffer(monkeypatch):
+    """ThreadedVideoReader sizes frame_buffer from fps_estimate and throttles appends while updating self.frame."""
+    from src.config import CONFIG
+
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_duration", 5)
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_post_seconds", 0.0)
+
+    with patch("src.video_reader.cv2.VideoCapture") as mock_vc_class:
+        mock_cap = MagicMock()
+        mock_vc_class.return_value = mock_cap
+        mock_cap.isOpened.return_value = True
+
+        reader = ThreadedVideoReader("rtsp://test-url", rolling_buffer_seconds=10.0, fps_estimate=10)
+        # needed_seconds = 10.0 -> ceil(10.0 * 10) + 5 = 105 (not 250+)
+        assert reader.frame_buffer.maxlen == 105
+
+        frames = [np.full((10, 10, 3), i, dtype=np.uint8) for i in range(6)]
+        # Simulate 6 reads at 50ms intervals (20 FPS) with buffer_fps=10 (100ms interval)
+        read_idx = {"i": 0}
+        times = [100.0 + i * 0.05 for i in range(6)]
+        fake_clock = {"t": 100.0}
+
+        def fake_read():
+            idx = read_idx["i"]
+            if idx < len(frames):
+                fake_clock["t"] = times[idx]
+                read_idx["i"] += 1
+                return True, frames[idx]
+            reader.running = False
+            return False, None
+
+        mock_cap.read.side_effect = fake_read
+        with patch("src.video_reader.time.time", side_effect=lambda: fake_clock["t"]):
+            reader.running = True
+            reader._update()
+
+        # Live frame is the very last frame read; buffer throttled to ~half the reads
+        assert np.array_equal(reader.frame, frames[-1])
+        assert len(reader.frame_buffer) == 3
+        buffered_vals = [int(f[0, 0, 0]) for _, f in reader.frame_buffer]
+        assert buffered_vals == [0, 2, 4]

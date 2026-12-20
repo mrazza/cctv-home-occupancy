@@ -1,4 +1,5 @@
 import os
+import math
 import cv2
 import time
 import threading
@@ -20,7 +21,13 @@ class ThreadedVideoReader:
                 f"rtsp_transport;{CONFIG.rtsp_transport}|fflags;nobuffer|flags;low_delay"
             )
 
-    def __init__(self, src: str, buffer_size: Optional[int] = None, rolling_buffer_seconds: float = 10.0, fps_estimate: int = 10):
+    def __init__(
+        self,
+        src: str,
+        buffer_size: Optional[int] = None,
+        rolling_buffer_seconds: float = 10.0,
+        fps_estimate: Optional[int] = None,
+    ):
         """
         Thread-safe background video reader to always retrieve the freshest frame,
         with an integrated rolling circular buffer for diagnostic video clip generation.
@@ -41,12 +48,18 @@ class ThreadedVideoReader:
         self._last_read_time = time.time()
         self._frame_count = 0
         
-        # Rolling frame circular buffer sized for native camera FPS (up to ~25 FPS)
+        buffer_fps = max(1, int(fps_estimate if fps_estimate is not None else CONFIG.fps_limit))
+        self._buffer_fps = float(buffer_fps)
+        self._buffer_min_interval = 1.0 / self._buffer_fps
+        self._last_buffer_time = 0.0
+
+        # Rolling frame circular buffer throttled to buffer_fps (default: CONFIG.fps_limit) to bound RAM.
+        # Uncompressed BGR frames use width*height*3 bytes each (~1.2 MB/frame at 480p, ~6.2 MB/frame at 1080p).
         needed_seconds = max(
             rolling_buffer_seconds,
             CONFIG.diagnostic_clip_duration + CONFIG.diagnostic_clip_post_seconds + 2.0,
         )
-        max_buffered = int(max(30, needed_seconds * max(fps_estimate, 25)))
+        max_buffered = int(max(30, math.ceil(needed_seconds * self._buffer_fps) + 5))
         self.frame_buffer: deque[Tuple[float, cv2.Mat]] = deque(maxlen=max_buffered)
         
         # Aspect ratio correction parameters
@@ -138,10 +151,16 @@ class ThreadedVideoReader:
             if ret and frame is not None:
                 frame = self._apply_aspect_ratio_correction(frame)
                 now_ts = time.time()
+                should_buffer = (
+                    self._last_buffer_time == 0.0
+                    or (now_ts - self._last_buffer_time) >= (self._buffer_min_interval * 0.9)
+                )
                 with self.lock:
                     self.ret = True
                     self.frame = frame
-                    self.frame_buffer.append((now_ts, frame.copy()))
+                    if should_buffer:
+                        self.frame_buffer.append((now_ts, frame.copy()))
+                        self._last_buffer_time = now_ts
                 self._last_read_time = now_ts
                 self._frame_count += 1
                 if self._frame_count % 3 == 0:  # Use a lower divisor so it's easily coverable in tests
