@@ -43,6 +43,13 @@ class ObjectTracker:
     # Class-level attribute to support mocking/autospecing
     session_id: Optional[str] = None
 
+    # Default thresholds for moving vs. stationary/stale active track detection
+    MOTION_REF_DRIFT_PX: float = 8.0
+    DEFAULT_MAX_STALE_FRAMES: int = 5
+    DEFAULT_MIN_ORIGIN_DISPLACEMENT_PX: float = 12.0
+    DEFAULT_STATIONARY_GRACE_FRAMES: int = 30
+    DEFAULT_MAX_IMMOBILE_FRAMES: int = 150
+
     def __init__(
         self,
         model_name: str = "yolov8n.pt",
@@ -737,29 +744,41 @@ with_reid: false
 
     def get_moving_active_track_count(
         self,
-        max_stale_frames: int = 5,
-        min_origin_displacement_px: float = 12.0,
-        stationary_grace_frames: int = 30,
-        max_immobile_frames: int = 150,
+        max_stale_frames: int = DEFAULT_MAX_STALE_FRAMES,
+        min_origin_displacement_px: float = DEFAULT_MIN_ORIGIN_DISPLACEMENT_PX,
+        stationary_grace_frames: int = DEFAULT_STATIONARY_GRACE_FRAMES,
+        max_immobile_frames: int = DEFAULT_MAX_IMMOBILE_FRAMES,
     ) -> int:
         """
         Counts active tracks that represent genuine recent movement (or a pending doorway ENTER),
         excluding stale tracks lingering in track_buffer and stationary background false positives.
+        Safe to call from API/SSE worker threads concurrently with process_frame().
         """
         count = 0
-        for tid in self.track_histories:
-            meta = self.track_meta.get(tid, {})
+        for tid in list(self.track_histories.keys()):
+            meta = self.track_meta.get(tid)
+            last_seen = self.track_last_seen.get(tid)
+            if meta is None or last_seen is None:
+                continue
+            frames_since_seen = self.frame_count - last_seen
+            last_move = meta.get("last_move_frame", self.frame_count)
             if meta.get("pending_enter"):
+                # Exempt absent pending_enter tracks from max_stale_frames while waiting on doorway_vanish_frames,
+                # but still apply max_immobile_frames if a pending_enter track remains visibly frozen in DOORWAY.
+                if frames_since_seen > 0:
+                    if frames_since_seen <= self.doorway_vanish_frames:
+                        count += 1
+                    continue
+                if (self.frame_count - last_move) >= max_immobile_frames:
+                    continue
                 count += 1
                 continue
-            last_seen = self.track_last_seen.get(tid, 0)
-            if (self.frame_count - last_seen) > max_stale_frames:
+            if frames_since_seen > max_stale_frames:
                 continue
             frames_seen = meta.get("frames_seen", 0)
             max_disp = float(meta.get("max_displacement", 0.0))
             if frames_seen >= stationary_grace_frames and max_disp < min_origin_displacement_px:
                 continue
-            last_move = meta.get("last_move_frame", self.frame_count)
             if (self.frame_count - last_move) >= max_immobile_frames:
                 continue
             count += 1
@@ -767,10 +786,10 @@ with_reid: false
 
     def has_moving_active_tracks(
         self,
-        max_stale_frames: int = 5,
-        min_origin_displacement_px: float = 12.0,
-        stationary_grace_frames: int = 30,
-        max_immobile_frames: int = 150,
+        max_stale_frames: int = DEFAULT_MAX_STALE_FRAMES,
+        min_origin_displacement_px: float = DEFAULT_MIN_ORIGIN_DISPLACEMENT_PX,
+        stationary_grace_frames: int = DEFAULT_STATIONARY_GRACE_FRAMES,
+        max_immobile_frames: int = DEFAULT_MAX_IMMOBILE_FRAMES,
     ) -> bool:
         return self.get_moving_active_track_count(
             max_stale_frames=max_stale_frames,
@@ -956,7 +975,7 @@ with_reid: false
             dist_from_origin = math.dist(curr_point, meta.get("first_point", curr_point))
             meta["max_displacement"] = max(float(meta.get("max_displacement", 0.0)), dist_from_origin)
             dist_from_ref = math.dist(curr_point, meta.get("motion_ref_point", curr_point))
-            if dist_from_ref >= 8.0:
+            if dist_from_ref >= self.MOTION_REF_DRIFT_PX:
                 meta["motion_ref_point"] = curr_point
                 meta["last_move_frame"] = self.frame_count
             self._append_meta_trajectory(meta, curr_point)

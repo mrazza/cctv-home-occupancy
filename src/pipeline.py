@@ -357,11 +357,6 @@ class PipelineOrchestrator:
                     logger.debug(f"No motion or moving active tracks. Cooldown counter decremented to: {self.cooldown_counter}")
                     if self.cooldown_counter <= 0:
                         logger.info("No motion or moving active tracks detected within cooldown window. Pipeline reverting to IDLE.")
-                        flush_fn = getattr(self.object_tracker, "flush_pending_tracks", None)
-                        if callable(flush_fn):
-                            flushed = flush_fn()
-                            if isinstance(flushed, list) and flushed:
-                                events.extend(flushed)
                         self._set_state("IDLE")
                         self.motion_detector.reset() # Reset background to adapt to any slow lighting changes
                         
