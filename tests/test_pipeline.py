@@ -1216,7 +1216,7 @@ def test_pipeline_near_miss_captures_thumbnail_before_encoding(db_manager, monke
 
 
 def test_pipeline_reverts_idle_on_stationary_tracks(db_manager):
-    """Non-empty track_histories with 0 moving tracks lets cooldown expire back to IDLE and flushes pending tracks."""
+    """Non-empty track_histories with 0 moving tracks lets cooldown expire back to IDLE without flushing live tracks."""
     mock_md = MagicMock(spec=MotionDetector)
     mock_md.detect.return_value = False
 
@@ -1246,5 +1246,5 @@ def test_pipeline_reverts_idle_on_stationary_tracks(db_manager):
     orch.process_single_frame(frame)
     assert orch.state == "IDLE"
     assert orch.cooldown_counter == 0
-    assert mock_ot.flush_pending_tracks.called is True
+    assert mock_ot.flush_pending_tracks.called is False
     assert mock_md.reset.called is True

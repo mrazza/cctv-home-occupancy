@@ -1242,9 +1242,18 @@ def test_has_moving_active_tracks_filters_stationary_and_stale(temp_dir):
             tracker.process_frame(frame)
         assert tracker.has_moving_active_tracks() is False
 
-        # pending_enter track counts as active even while unseen
+        # Absent pending_enter track counts as active while within doorway_vanish_frames
         tracker.track_meta[2]["pending_enter"] = True
         assert tracker.has_moving_active_tracks() is True
+
+        # Absent pending_enter track past doorway_vanish_frames is no longer counted
+        tracker.track_last_seen[2] = tracker.frame_count - (tracker.doorway_vanish_frames + 1)
+        assert tracker.has_moving_active_tracks() is False
+
+        # Visibly frozen pending_enter track stops counting once >= max_immobile_frames elapse
+        tracker.track_last_seen[2] = tracker.frame_count
+        tracker.track_meta[2]["last_move_frame"] = tracker.frame_count - 150
+        assert tracker.has_moving_active_tracks() is False
 
 
 def test_has_moving_active_tracks_filters_track_that_becomes_immobile(temp_dir):
