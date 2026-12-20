@@ -1211,3 +1211,59 @@ def test_trajectory_uniform_decimation_over_long_track(temp_dir):
         assert traj[-1] == [960.0, 50.0]
         # Uniform sampling keeps midpoint near the middle (~408), not bunched at the end (~850)
         assert 350.0 <= traj[25][0] <= 470.0
+
+
+def test_has_moving_active_tracks_filters_stationary_and_stale(temp_dir):
+    """Stationary tracks (>=30f, <12px) and stale buffer tracks (>5f unseen) are excluded; pending_enter stays active."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(snapshot_dir=temp_dir, track_buffer=60, tracker_point="centroid")
+        frame = np.zeros((100, 200, 3), dtype=np.uint8)
+
+        # Track 1: stationary for 30 frames (displacement 2px < 12px)
+        for i in range(30):
+            dx = 2 if i % 2 else 0
+            mock_yolo.return_value.track.return_value = [
+                MockResult(boxes=MockBoxes([[40 + dx, 30, 60 + dx, 70]], [1], [0.5]))
+            ]
+            tracker.process_frame(frame)
+            if i < 29:
+                assert tracker.has_moving_active_tracks() is True
+        assert tracker.get_moving_active_track_count() == 0
+        assert tracker.has_moving_active_tracks() is False
+
+        # Track 2: moves >= 12px -> active, then goes unseen > 5 frames -> stale excluded
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[40, 30, 60, 70]], [2], [0.8]))]
+        tracker.process_frame(frame)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[60, 30, 80, 70]], [2], [0.8]))]
+        tracker.process_frame(frame)
+        assert tracker.has_moving_active_tracks() is True
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([], [], []))]
+        for _ in range(6):
+            tracker.process_frame(frame)
+        assert tracker.has_moving_active_tracks() is False
+
+        # pending_enter track counts as active even while unseen
+        tracker.track_meta[2]["pending_enter"] = True
+        assert tracker.has_moving_active_tracks() is True
+
+
+def test_has_moving_active_tracks_filters_track_that_becomes_immobile(temp_dir):
+    """A track that moved initially but then stays immobile >= 150 frames is excluded."""
+    with patch("src.object_tracker.YOLO") as mock_yolo:
+        tracker = ObjectTracker(snapshot_dir=temp_dir, track_buffer=60, tracker_point="centroid")
+        frame = np.zeros((100, 200, 3), dtype=np.uint8)
+
+        # Move 30px from x=50 to x=80
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[40, 30, 60, 70]], [9], [0.8]))]
+        tracker.process_frame(frame)
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[70, 30, 90, 70]], [9], [0.8]))]
+        tracker.process_frame(frame)
+        assert tracker.has_moving_active_tracks() is True
+
+        # Stay motionless at x=80 for 150 frames
+        mock_yolo.return_value.track.return_value = [MockResult(boxes=MockBoxes([[70, 30, 90, 70]], [9], [0.8]))]
+        for _ in range(149):
+            tracker.process_frame(frame)
+            assert tracker.has_moving_active_tracks() is True
+        tracker.process_frame(frame)
+        assert tracker.has_moving_active_tracks() is False

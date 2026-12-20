@@ -1373,3 +1373,24 @@ def test_sse_emits_keepalive_independently_of_heartbeat(monkeypatch):
         assert any(c.startswith(": keepalive") for c in chunks)
 
     asyncio.run(_run())
+
+
+def test_api_status_includes_cooldown_and_moving_tracks():
+    from src.pipeline import OrchestratorRegistry
+
+    mock_orch = MagicMock()
+    mock_orch.state = "ACTIVE"
+    mock_orch.object_tracker.session_id = "cool-sess"
+    mock_orch.object_tracker.track_histories = {1: [(10.0, 20.0)], 2: [(30.0, 40.0)]}
+    mock_orch._get_moving_active_track_count.return_value = 0
+    mock_orch.last_motion_detected = False
+    mock_orch.cooldown_counter = 42
+
+    OrchestratorRegistry.set_instance(mock_orch)
+    resp = client.get("/status")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["active_tracks"] == 2
+    assert data["moving_active_tracks"] == 0
+    assert data["last_motion_detected"] is False
+    assert data["cooldown_counter"] == 42
