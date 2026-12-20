@@ -1287,10 +1287,17 @@ def get_current_frame(
 @app.get("/stream/events", tags=["Stream"], dependencies=[Depends(_require_read_auth)])
 async def stream_events(request: Request):
     """Server-Sent Events endpoint pushing real-time status, activity, and near-miss updates."""
+    if _streams_shutting_down or event_broadcaster.is_shutting_down():
+        raise HTTPException(status_code=503, detail="Server is shutting down")
     loop = asyncio.get_running_loop()
     queue = event_broadcaster.subscribe(loop)
     if queue is None:
-        raise HTTPException(status_code=503, detail="Too many active SSE subscribers")
+        detail = (
+            "Server is shutting down"
+            if (_streams_shutting_down or event_broadcaster.is_shutting_down())
+            else "Too many active SSE subscribers"
+        )
+        raise HTTPException(status_code=503, detail=detail)
 
     async def event_generator():
         last_heartbeat = time.monotonic()

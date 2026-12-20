@@ -100,18 +100,27 @@ def test_object_tracker_from_config_forwards_all_fields(temp_dir):
 
 
 def test_graceful_uvicorn_server_signals_stream_shutdown():
-    """_GracefulUvicornServer.handle_exit wakes open SSE/MJPEG streams and sets should_exit."""
-    import signal
+    """_GracefulUvicornServer.shutdown signals SSE/MJPEG shutdown on the event loop before super().shutdown()."""
+    import asyncio
     import uvicorn
     import src.api as api
     from run import _GracefulUvicornServer
 
+    order = []
     api.reset_stream_shutdown()
     try:
         server = _GracefulUvicornServer(uvicorn.Config("src.api:app"))
-        with patch("src.api.signal_stream_shutdown") as mock_shutdown:
-            server.handle_exit(signal.SIGTERM, None)
-            mock_shutdown.assert_called_once()
-        assert server.should_exit is True
+
+        async def fake_super_shutdown(self, sockets=None):
+            order.append("super.shutdown")
+
+        def fake_signal_shutdown():
+            order.append("signal_stream_shutdown")
+
+        with patch("src.api.signal_stream_shutdown", side_effect=fake_signal_shutdown), \
+             patch.object(uvicorn.Server, "shutdown", new=fake_super_shutdown):
+            asyncio.run(server.shutdown())
+
+        assert order == ["signal_stream_shutdown", "super.shutdown"]
     finally:
         api.reset_stream_shutdown()
