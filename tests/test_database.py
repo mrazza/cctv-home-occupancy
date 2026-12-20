@@ -426,3 +426,64 @@ def test_database_migration_adds_all_new_columns(temp_dir):
     assert ev.occupancy_before == 1
     assert ev.occupancy_after == 0
     assert ev.trajectory == [[1.0, 2.0]]
+
+
+def test_database_backfill_clip_paths_idempotent(temp_dir):
+    """Startup backfill populates clip_path for exact and microsecond-drifted legacy rows only."""
+    import os
+    import sqlite3
+
+    clip_dir = os.path.join(temp_dir, "clips")
+    os.makedirs(clip_dir, exist_ok=True)
+    exact_clip = os.path.join(clip_dir, "leave_id1417_20261219_214713_042623.mp4")
+    drifted_clip = os.path.join(clip_dir, "enter_id99_20261219_100000_999999.mp4")
+    with open(exact_clip, "wb") as f:
+        f.write(b"exact")
+    with open(drifted_clip, "wb") as f:
+        f.write(b"drifted")
+
+    db_path = os.path.join(temp_dir, "backfill.db")
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute("""
+            CREATE TABLE presence_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                is_someone_home BOOLEAN NOT NULL DEFAULT 0,
+                current_occupancy INTEGER NOT NULL DEFAULT 0,
+                last_updated DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        conn.execute("""
+            CREATE TABLE events_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL CHECK(event_type IN ('ENTER', 'LEAVE', 'FORCE_RESET', 'PORCH_VISIT', 'INFERRED_ENTER')),
+                tracker_id INTEGER,
+                confidence REAL,
+                timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                snapshot_path TEXT,
+                session_id TEXT,
+                luminance REAL,
+                blur_metric REAL,
+                roi_luminance REAL
+            );
+        """)
+        conn.execute("INSERT INTO presence_state (id, is_someone_home, current_occupancy) VALUES (1, 0, 0);")
+        conn.execute(
+            "INSERT INTO events_log (event_type, tracker_id, snapshot_path) VALUES "
+            "('LEAVE', 1417, 'snapshots/leave_id1417_20261219_214713_042623.jpg'), "
+            "('ENTER', 99, 'snapshots/enter_id99_20261219_100000_111111.jpg'), "
+            "('ENTER', 50, 'snapshots/enter_id50_20261219_110000_000000.jpg'), "
+            "('FORCE_RESET', NULL, NULL);"
+        )
+    conn.close()
+
+    # Startup with clip_dir triggers migration + backfill
+    db = DatabaseManager(db_path, clip_dir=clip_dir)
+    events = {e.id: e for e in db.get_recent_events(limit=10)}
+    assert events[1].clip_path == exact_clip
+    assert events[2].clip_path == drifted_clip
+    assert events[3].clip_path is None  # no clip on disk
+    assert events[4].clip_path is None  # FORCE_RESET, no snapshot_path
+
+    # Idempotent: re-running backfill updates 0 rows
+    assert db.backfill_clip_paths(clip_dir) == 0

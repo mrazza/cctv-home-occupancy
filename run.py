@@ -104,7 +104,7 @@ def main():
 
     # Initialize DB
     logger.info(f"Initializing presence database at: {CONFIG.db_path}")
-    db_manager = DatabaseManager(CONFIG.db_path)
+    db_manager = DatabaseManager(CONFIG.db_path, clip_dir=CONFIG.diagnostic_clip_dir)
     
     threads = []
     orchestrator = None

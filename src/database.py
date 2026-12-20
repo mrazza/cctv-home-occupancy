@@ -1,9 +1,83 @@
+import glob
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime
 from typing import Any, List, Optional, Tuple
 from src.types import PresenceState, DatabaseEvent
+
+_CLIP_EXTENSIONS = {".mp4", ".avi"}
+_CLIP_TS_RE = re.compile(r"^(?P<head>.+)_(?P<date>\d{8})_(?P<time>\d{6})(?:_(?P<us>\d{6}))?$")
+
+
+def resolve_clip_on_disk(
+    clip_dir: str,
+    filename: str,
+    allow_prefix_match: bool = True,
+) -> Optional[str]:
+    """
+    Safely resolves a video clip filename inside clip_dir, returning its path if present.
+    When allow_prefix_match is True, falls back to second- and date-scoped prefix matching
+    to resolve microsecond drift between snapshot and clip timestamps.
+    """
+    if not clip_dir or not os.path.isdir(clip_dir):
+        return None
+    if not filename or filename != os.path.basename(filename) or filename.startswith(".") or ".." in filename or "/" in filename or "\\" in filename:
+        return None
+    base, raw_ext = os.path.splitext(filename)
+    if raw_ext.lower() not in _CLIP_EXTENSIONS:
+        return None
+
+    base_real = os.path.realpath(clip_dir)
+    exact_path = os.path.join(clip_dir, filename)
+    exact_real = os.path.realpath(exact_path)
+    if os.path.commonpath([base_real, exact_real]) != base_real:
+        return None
+    if os.path.isfile(exact_real):
+        return exact_path
+
+    if not allow_prefix_match:
+        return None
+
+    m = _CLIP_TS_RE.match(base)
+    if not m:
+        return None
+
+    head = m.group("head")
+    date_part = m.group("date")
+    time_part = m.group("time")
+
+    sec_prefix = f"{head}_{date_part}_{time_part}"
+    matches = sorted(
+        glob.glob(os.path.join(clip_dir, f"{glob.escape(sec_prefix)}*{glob.escape(raw_ext)}"))
+    )
+    if not matches:
+        date_prefix = f"{head}_{date_part}_"
+        matches = sorted(
+            glob.glob(os.path.join(clip_dir, f"{glob.escape(date_prefix)}*{glob.escape(raw_ext)}"))
+        )
+
+    for match in matches:
+        match_real = os.path.realpath(match)
+        if os.path.commonpath([base_real, match_real]) == base_real and os.path.isfile(match_real):
+            return os.path.join(clip_dir, os.path.basename(match))
+
+    return None
+
+
+def derive_clip_from_snapshot(clip_dir: str, snapshot_path: Optional[str]) -> Optional[str]:
+    """Derives and resolves an existing .mp4/.avi clip path in clip_dir from a snapshot path."""
+    if not snapshot_path or not clip_dir or not os.path.isdir(clip_dir):
+        return None
+    snap_base = os.path.basename(snapshot_path)
+    stem, _ = os.path.splitext(snap_base)
+    if not stem or stem.startswith("."):
+        return None
+    return (
+        resolve_clip_on_disk(clip_dir, f"{stem}.mp4", allow_prefix_match=True)
+        or resolve_clip_on_disk(clip_dir, f"{stem}.avi", allow_prefix_match=True)
+    )
 
 _EVENTS_SELECT_COLS = (
     "id, event_type, tracker_id, confidence, timestamp, snapshot_path, "
@@ -97,16 +171,47 @@ def _row_to_event(row: sqlite3.Row) -> DatabaseEvent:
 
 
 class DatabaseManager:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, clip_dir: Optional[str] = None):
         """
         Initializes the DatabaseManager, creating parent directories for the SQLite file if needed,
-        and triggers table initialization and schema migration.
+        and triggers table initialization, schema migration, and optional clip_path backfill.
         """
         self.db_path = db_path
         db_dir = os.path.dirname(self.db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         self.init_db()
+        if clip_dir:
+            self.backfill_clip_paths(clip_dir)
+
+    def backfill_clip_paths(self, clip_dir: str) -> int:
+        """
+        Idempotently backfills events_log.clip_path for legacy rows where clip_path IS NULL
+        and snapshot_path IS NOT NULL, if a matching .mp4/.avi exists in clip_dir.
+        Returns the number of rows updated.
+        """
+        if not clip_dir or not os.path.isdir(clip_dir):
+            return 0
+        conn = self.get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT id, snapshot_path FROM events_log WHERE clip_path IS NULL AND snapshot_path IS NOT NULL"
+            ).fetchall()
+            updates: List[Tuple[str, int]] = []
+            for row in rows:
+                resolved = derive_clip_from_snapshot(clip_dir, row["snapshot_path"])
+                if resolved:
+                    updates.append((resolved, int(row["id"])))
+            if updates:
+                with conn:
+                    conn.executemany(
+                        "UPDATE events_log SET clip_path = ? WHERE id = ?",
+                        updates,
+                    )
+                    conn.commit()
+            return len(updates)
+        finally:
+            conn.close()
 
     def get_connection(self) -> sqlite3.Connection:
         """
