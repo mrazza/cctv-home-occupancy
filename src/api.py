@@ -9,9 +9,10 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -23,8 +24,10 @@ from pydantic import BaseModel, Field
 from src import __version__
 from src.config import CONFIG
 from src.database import (
+    ClipDirIndex,
     DatabaseManager,
     _normalize_iso_for_query,
+    build_clip_index,
     derive_clip_from_snapshot,
     resolve_clip_on_disk,
 )
@@ -40,10 +43,49 @@ from src.visualization import (
     draw_zonal_tripwire,
 )
 
+_mjpeg_lock = threading.Lock()
+_mjpeg_viewers = 0
+_mjpeg_shutdown_events: Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+_streams_shutting_down = False
+
+
+def signal_stream_shutdown() -> None:
+    """Signals all active SSE and MJPEG streams to terminate immediately so uvicorn exits promptly."""
+    global _streams_shutting_down
+    with _mjpeg_lock:
+        _streams_shutting_down = True
+        mjpeg_waiters = list(_mjpeg_shutdown_events)
+    event_broadcaster.signal_shutdown()
+    for loop, ev in mjpeg_waiters:
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(ev.set)
+        except RuntimeError:
+            pass
+
+
+def reset_stream_shutdown() -> None:
+    """Resets stream shutdown flags on server startup or between tests."""
+    global _streams_shutting_down
+    with _mjpeg_lock:
+        _streams_shutting_down = False
+    event_broadcaster.reset_shutdown()
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    reset_stream_shutdown()
+    try:
+        yield
+    finally:
+        signal_stream_shutdown()
+
+
 app = FastAPI(
     title="House Presence Monitoring API",
     description="API to query real-time occupancy and enter/exit events from local CCTV feed.",
     version=__version__,
+    lifespan=_app_lifespan,
 )
 logger = logging.getLogger(__name__)
 
@@ -54,9 +96,6 @@ SSE_HEARTBEAT_SECONDS = 8.0
 SSE_KEEPALIVE_SECONDS = 15.0
 MAX_MJPEG_VIEWERS = 4
 _STORAGE_CACHE_TTL_SECONDS = 30.0
-
-_mjpeg_lock = threading.Lock()
-_mjpeg_viewers = 0
 
 _storage_cache_lock = threading.Lock()
 _storage_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, float]]] = {}
@@ -381,7 +420,10 @@ def _build_status_response() -> StatusResponse:
     )
 
 
-def _event_to_log_item(e: DatabaseEvent) -> EventLogItem:
+def _event_to_log_item(
+    e: DatabaseEvent,
+    clip_index: Optional[ClipDirIndex] = None,
+) -> EventLogItem:
     raw_clip = getattr(e, "clip_path", None)
     resolved_clip: Optional[str] = None
     if raw_clip:
@@ -389,13 +431,20 @@ def _event_to_log_item(e: DatabaseEvent) -> EventLogItem:
             resolved_clip = raw_clip
         else:
             # Exact-only fallback inside configured clip_dir so a deleted clip never matches a different one
-            resolved_clip = resolve_clip_on_disk(
-                CONFIG.diagnostic_clip_dir,
-                os.path.basename(raw_clip),
-                allow_prefix_match=False,
-            )
+            base_clip = os.path.basename(raw_clip)
+            if clip_index is not None:
+                resolved_clip = clip_index.resolve(base_clip, allow_prefix_match=False)
+            else:
+                resolved_clip = resolve_clip_on_disk(
+                    CONFIG.diagnostic_clip_dir,
+                    base_clip,
+                    allow_prefix_match=False,
+                )
     elif e.snapshot_path:
-        resolved_clip = derive_clip_from_snapshot(CONFIG.diagnostic_clip_dir, e.snapshot_path)
+        if clip_index is not None:
+            resolved_clip = clip_index.derive_from_snapshot(e.snapshot_path)
+        else:
+            resolved_clip = derive_clip_from_snapshot(CONFIG.diagnostic_clip_dir, e.snapshot_path)
         if resolved_clip and hasattr(db_manager, "update_event_clip_path"):
             try:
                 db_manager.update_event_clip_path(e.id, resolved_clip)
@@ -651,7 +700,13 @@ def get_events(
                 low_light_threshold=CONFIG.low_light_threshold,
             )
         response.headers["X-Total-Count"] = str(total)
-        return [_event_to_log_item(e) for e in events]
+        needs_index = any(
+            (not getattr(e, "clip_path", None) and e.snapshot_path)
+            or (getattr(e, "clip_path", None) and not os.path.isfile(e.clip_path))
+            for e in events
+        )
+        clip_index = build_clip_index(CONFIG.diagnostic_clip_dir) if needs_index else None
+        return [_event_to_log_item(e, clip_index=clip_index) for e in events]
     except HTTPException:
         raise
     except Exception as e:
@@ -1209,20 +1264,25 @@ async def stream_events(request: Request):
         last_heartbeat = time.monotonic()
         last_keepalive = time.monotonic()
         try:
+            if _streams_shutting_down or event_broadcaster.is_shutting_down():
+                return
             yield _format_sse("status", _build_status_response().model_dump())
             while True:
-                if await request.is_disconnected():
+                if _streams_shutting_down or event_broadcaster.is_shutting_down() or await request.is_disconnected():
                     break
                 timeout = min(SSE_HEARTBEAT_SECONDS, SSE_KEEPALIVE_SECONDS)
                 try:
-                    event_name, data = await asyncio.wait_for(queue.get(), timeout=timeout)
+                    item = await asyncio.wait_for(queue.get(), timeout=timeout)
+                    if item is None:
+                        break
+                    event_name, data = item
                     yield _format_sse(event_name, data)
                     now = time.monotonic()
                     if event_name == "status":
                         last_heartbeat = now
                     last_keepalive = now
                 except asyncio.TimeoutError:
-                    if await request.is_disconnected():
+                    if _streams_shutting_down or event_broadcaster.is_shutting_down() or await request.is_disconnected():
                         break
                     now = time.monotonic()
                     if (now - last_heartbeat) >= SSE_HEARTBEAT_SECONDS:
@@ -1261,10 +1321,14 @@ async def stream_mjpeg(
 ):
     """Low-overhead MJPEG live video stream capped at 10 FPS and 4 concurrent viewers."""
     global _mjpeg_viewers
+    loop = asyncio.get_running_loop()
+    shutdown_ev = asyncio.Event()
+    waiter = (loop, shutdown_ev)
     with _mjpeg_lock:
-        if _mjpeg_viewers >= MAX_MJPEG_VIEWERS:
-            raise HTTPException(status_code=503, detail="Too many active MJPEG viewers")
+        if _streams_shutting_down or _mjpeg_viewers >= MAX_MJPEG_VIEWERS:
+            raise HTTPException(status_code=503, detail="Too many active MJPEG viewers" if not _streams_shutting_down else "Server is shutting down")
         _mjpeg_viewers += 1
+        _mjpeg_shutdown_events.add(waiter)
 
     interval = 1.0 / float(fps)
 
@@ -1274,7 +1338,7 @@ async def stream_mjpeg(
         cached_jpeg: Optional[bytes] = None
         try:
             while True:
-                if await request.is_disconnected():
+                if _streams_shutting_down or shutdown_ev.is_set() or await request.is_disconnected():
                     break
                 frame, seq, _ = FrameRegistry.get_frame_with_meta()
                 if frame is not None:
@@ -1299,11 +1363,16 @@ async def stream_mjpeg(
                         f"Content-Length: {len(jpeg_bytes)}\r\n\r\n"
                     ).encode("ascii")
                     yield header + jpeg_bytes + b"\r\n"
-                await asyncio.sleep(interval)
+                try:
+                    await asyncio.wait_for(shutdown_ev.wait(), timeout=interval)
+                    break
+                except asyncio.TimeoutError:
+                    pass
         except asyncio.CancelledError:
             pass
         finally:
             with _mjpeg_lock:
+                _mjpeg_shutdown_events.discard(waiter)
                 _mjpeg_viewers = max(0, _mjpeg_viewers - 1)
 
     return StreamingResponse(

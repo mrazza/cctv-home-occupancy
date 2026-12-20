@@ -97,3 +97,21 @@ def test_object_tracker_from_config_forwards_all_fields(temp_dir):
     assert "track_low_thresh: 0.060" in yaml_text
     assert "new_track_thresh: 0.210" in yaml_text
     assert "match_thresh: 0.750" in yaml_text
+
+
+def test_graceful_uvicorn_server_signals_stream_shutdown():
+    """_GracefulUvicornServer.handle_exit wakes open SSE/MJPEG streams and sets should_exit."""
+    import signal
+    import uvicorn
+    import src.api as api
+    from run import _GracefulUvicornServer
+
+    api.reset_stream_shutdown()
+    try:
+        server = _GracefulUvicornServer(uvicorn.Config("src.api:app"))
+        with patch("src.api.signal_stream_shutdown") as mock_shutdown:
+            server.handle_exit(signal.SIGTERM, None)
+            mock_shutdown.assert_called_once()
+        assert server.should_exit is True
+    finally:
+        api.reset_stream_shutdown()

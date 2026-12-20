@@ -9,8 +9,8 @@ MAX_SUBSCRIBERS = 16
 QUEUE_MAXSIZE = 64
 
 
-def _enqueue_drop_oldest(queue: asyncio.Queue, item: Tuple[str, Dict[str, Any]]) -> None:
-    """Pushes an item into a bounded asyncio.Queue, dropping the oldest entry if full."""
+def _enqueue_drop_oldest(queue: asyncio.Queue, item: Optional[Tuple[str, Dict[str, Any]]]) -> None:
+    """Pushes an item (or None shutdown sentinel) into a bounded asyncio.Queue, dropping oldest if full."""
     if queue.full():
         try:
             queue.get_nowait()
@@ -33,11 +33,33 @@ class EventBroadcaster:
         self.queue_maxsize = queue_maxsize
         self._lock = threading.Lock()
         self._subscribers: Dict[asyncio.Queue, asyncio.AbstractEventLoop] = {}
+        self._shutting_down: bool = False
+
+    def is_shutting_down(self) -> bool:
+        with self._lock:
+            return self._shutting_down
+
+    def reset_shutdown(self) -> None:
+        """Clears the shutdown flag on server startup or between tests."""
+        with self._lock:
+            self._shutting_down = False
+
+    def signal_shutdown(self) -> None:
+        """Marks broadcaster shutting down and wakes every active subscriber queue with None."""
+        with self._lock:
+            self._shutting_down = True
+            items = list(self._subscribers.items())
+        for queue, loop in items:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(_enqueue_drop_oldest, queue, None)
+            except RuntimeError:
+                pass
 
     def subscribe(self, loop: asyncio.AbstractEventLoop) -> Optional[asyncio.Queue]:
-        """Registers a new subscriber queue on the given loop, or returns None if at capacity."""
+        """Registers a new subscriber queue on the given loop, or returns None if full/shutting down."""
         with self._lock:
-            if len(self._subscribers) >= self.max_subscribers:
+            if self._shutting_down or len(self._subscribers) >= self.max_subscribers:
                 return None
             queue: asyncio.Queue = asyncio.Queue(maxsize=self.queue_maxsize)
             self._subscribers[queue] = loop

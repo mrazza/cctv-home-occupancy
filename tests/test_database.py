@@ -487,3 +487,44 @@ def test_database_backfill_clip_paths_idempotent(temp_dir):
 
     # Idempotent: re-running backfill updates 0 rows
     assert db.backfill_clip_paths(clip_dir) == 0
+
+
+def test_database_backfill_clip_paths_single_pass_performance(temp_dir):
+    """Single-pass ClipDirIndex backfills hundreds of rows and clips quickly and accurately."""
+    import os
+    import time
+
+    clip_dir = os.path.join(temp_dir, "many_clips")
+    os.makedirs(clip_dir, exist_ok=True)
+    for i in range(200):
+        clip_name = f"enter_id{i}_20261219_{i // 60:02d}{i % 60:02d}00_000001.mp4"
+        with open(os.path.join(clip_dir, clip_name), "wb") as f:
+            f.write(b"x")
+
+    db_path = os.path.join(temp_dir, "many.db")
+    db = DatabaseManager(db_path)
+    conn = db.get_connection()
+    with conn:
+        rows = [
+            (
+                "ENTER",
+                i,
+                f"snapshots/enter_id{i}_20261219_{i // 60:02d}{i % 60:02d}00_999999.jpg"
+                if i < 200
+                else f"snapshots/leave_id{i}_20261219_230000_000000.jpg",
+            )
+            for i in range(500)
+        ]
+        conn.executemany(
+            "INSERT INTO events_log (event_type, tracker_id, snapshot_path) VALUES (?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    conn.close()
+
+    t0 = time.monotonic()
+    updated = db.backfill_clip_paths(clip_dir)
+    elapsed = time.monotonic() - t0
+    assert updated == 200
+    assert elapsed < 0.5
+    assert db.backfill_clip_paths(clip_dir) == 0
