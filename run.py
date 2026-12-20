@@ -14,15 +14,15 @@ logger = logging.getLogger(__name__)
 
 
 class _GracefulUvicornServer(uvicorn.Server):
-    """Uvicorn server subclass that wakes open SSE/MJPEG streams immediately on SIGTERM/SIGINT."""
+    """Uvicorn server subclass that wakes open SSE/MJPEG streams on the event loop before shutdown waits."""
 
-    def handle_exit(self, sig, frame):
+    async def shutdown(self, sockets=None):
         try:
             from src.api import signal_stream_shutdown
             signal_stream_shutdown()
         except Exception:
             pass
-        super().handle_exit(sig, frame)
+        await super().shutdown(sockets=sockets)
 
 def run_pipeline(orchestrator, rtsp_url):
     """

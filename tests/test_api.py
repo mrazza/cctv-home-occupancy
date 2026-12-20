@@ -1272,6 +1272,14 @@ def test_signal_stream_shutdown_exits_sse_and_mjpeg_immediately():
 
             assert event_broadcaster.subscriber_count() == 0
             assert api._mjpeg_viewers == 0
+
+            # New SSE/MJPEG connections while shutting down return clear 503 detail
+            r_sse_sd = client.get("/stream/events")
+            assert r_sse_sd.status_code == 503
+            assert r_sse_sd.json()["detail"] == "Server is shutting down"
+            r_mjpeg_sd = client.get("/stream/mjpeg")
+            assert r_mjpeg_sd.status_code == 503
+            assert r_mjpeg_sd.json()["detail"] == "Server is shutting down"
         finally:
             api.reset_stream_shutdown()
 
