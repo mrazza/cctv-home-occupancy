@@ -22,7 +22,12 @@ from pydantic import BaseModel, Field
 
 from src import __version__
 from src.config import CONFIG
-from src.database import DatabaseManager, _normalize_iso_for_query
+from src.database import (
+    DatabaseManager,
+    _normalize_iso_for_query,
+    derive_clip_from_snapshot,
+    resolve_clip_on_disk,
+)
 from src.events_bus import event_broadcaster
 from src.pipeline import FrameRegistry
 from src.preprocessing import enhance_low_light as apply_low_light_enhancement
@@ -57,7 +62,7 @@ _storage_cache_lock = threading.Lock()
 _storage_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, float]]] = {}
 
 # Initialize Database Manager
-db_manager = DatabaseManager(CONFIG.db_path)
+db_manager = DatabaseManager(CONFIG.db_path, clip_dir=CONFIG.diagnostic_clip_dir)
 
 # Ensure snapshot directory exists
 os.makedirs(CONFIG.snapshot_dir, exist_ok=True)
@@ -378,10 +383,28 @@ def _build_status_response() -> StatusResponse:
 
 def _event_to_log_item(e: DatabaseEvent) -> EventLogItem:
     raw_clip = getattr(e, "clip_path", None)
-    clip_exists = bool(raw_clip and os.path.exists(raw_clip))
+    resolved_clip: Optional[str] = None
+    if raw_clip:
+        if os.path.isfile(raw_clip):
+            resolved_clip = raw_clip
+        else:
+            # Exact-only fallback inside configured clip_dir so a deleted clip never matches a different one
+            resolved_clip = resolve_clip_on_disk(
+                CONFIG.diagnostic_clip_dir,
+                os.path.basename(raw_clip),
+                allow_prefix_match=False,
+            )
+    elif e.snapshot_path:
+        resolved_clip = derive_clip_from_snapshot(CONFIG.diagnostic_clip_dir, e.snapshot_path)
+        if resolved_clip and hasattr(db_manager, "update_event_clip_path"):
+            try:
+                db_manager.update_event_clip_path(e.id, resolved_clip)
+            except Exception as exc:
+                logger.debug(f"Failed to backfill clip_path for event {e.id}: {exc}")
+
     data = asdict(e)
-    data["clip_path"] = raw_clip if clip_exists else None
-    data["has_clip"] = clip_exists
+    data["clip_path"] = resolved_clip
+    data["has_clip"] = bool(resolved_clip)
     return EventLogItem(**data)
 
 
@@ -933,32 +956,14 @@ def get_clip(filename: str):
     Supports prefix matching to resolve microsecond drift and on-demand
     H.264 web transcoding for HTML5 video element compatibility.
     """
-    filepath = _safe_resolve_path(CONFIG.diagnostic_clip_dir, filename)
+    # Validate filename and extension safely before resolving (exact or prefix match)
+    _safe_resolve_path(CONFIG.diagnostic_clip_dir, filename)
     ext = os.path.splitext(filename)[1].lower()
     if filename.startswith(".") or ext not in {".mp4", ".avi"}:
         raise HTTPException(status_code=400, detail="Unsupported clip file type")
-    if not os.path.exists(filepath):
-        safe_name = os.path.basename(filename)
-        base, raw_ext = os.path.splitext(safe_name)
-        matches = []
-        m = re.match(r"^(?P<head>.+)_(?P<date>\d{8})_(?P<time>\d{6})(?:_(?P<us>\d{6}))?$", base)
-        if m:
-            head = m.group("head")
-            date_part = m.group("date")
-            time_part = m.group("time")
-            sec_prefix = f"{head}_{date_part}_{time_part}"
-            matches = sorted(
-                glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(sec_prefix)}*{glob.escape(raw_ext)}"))
-            )
-            if not matches:
-                date_prefix = f"{head}_{date_part}_"
-                matches = sorted(
-                    glob.glob(os.path.join(CONFIG.diagnostic_clip_dir, f"{glob.escape(date_prefix)}*{glob.escape(raw_ext)}"))
-                )
-        if matches:
-            filepath = matches[0]
-        else:
-            raise HTTPException(status_code=404, detail="Clip not found")
+    filepath = resolve_clip_on_disk(CONFIG.diagnostic_clip_dir, filename, allow_prefix_match=True)
+    if not filepath:
+        raise HTTPException(status_code=404, detail="Clip not found")
 
     return _serve_web_video(filepath, CONFIG.diagnostic_clip_dir)
 

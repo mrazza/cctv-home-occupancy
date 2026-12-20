@@ -726,6 +726,58 @@ def test_events_enriched_fields_and_has_clip(db_manager, tmp_path):
     assert enter_ev["trajectory"] == [[100.0, 200.0], [200.0, 300.0], [300.0, 400.0]]
 
 
+def test_events_legacy_clip_resolution_and_deleted_clip(db_manager, tmp_path, monkeypatch):
+    """GET /events resolves & backfills legacy NULL clip_path, returns false for deleted or snapshotless rows."""
+    from src.config import CONFIG
+
+    clip_dir = tmp_path / "clips"
+    clip_dir.mkdir()
+    monkeypatch.setattr(CONFIG, "diagnostic_clip_dir", str(clip_dir))
+
+    legacy_clip = clip_dir / "leave_id1417_20261219_214713_042623.mp4"
+    legacy_clip.write_bytes(b"fake mp4 data")
+    other_same_day_clip = clip_dir / "leave_id1417_20261219_100000_000000.mp4"
+    other_same_day_clip.write_bytes(b"different clip")
+
+    # 1. Legacy row: clip_path=NULL, matching .mp4 on disk
+    e_legacy = db_manager.log_event(
+        "LEAVE",
+        tracker_id=1417,
+        snapshot_path="snapshots/leave_id1417_20261219_214713_042623.jpg",
+    )
+    # 2. Deleted/rotated row: stored clip_path points to missing file (must NOT match other_same_day_clip)
+    deleted_path = str(clip_dir / "leave_id1417_20261219_120000_000000.mp4")
+    e_deleted = db_manager.log_event(
+        "LEAVE",
+        tracker_id=1417,
+        snapshot_path="snapshots/leave_id1417_20261219_120000_000000.jpg",
+        clip_path=deleted_path,
+    )
+    # 3. FORCE_RESET row with no snapshot_path
+    e_reset = db_manager.force_reset_state(is_someone_home=False, current_occupancy=0, reason="sync")
+
+    resp = client.get("/events?limit=10")
+    assert resp.status_code == 200
+    by_id = {ev["id"]: ev for ev in resp.json()}
+
+    assert by_id[e_legacy]["has_clip"] is True
+    assert by_id[e_legacy]["clip_path"] == str(legacy_clip)
+    # Verify served cleanly by GET /clip/{basename} with Range 206
+    r_clip = client.get(
+        f"/clip/{os.path.basename(by_id[e_legacy]['clip_path'])}",
+        headers={"Range": "bytes=0-3"},
+    )
+    assert r_clip.status_code == 206
+    # Verify backfilled in SQLite
+    assert db_manager.get_event_by_id(e_legacy).clip_path == str(legacy_clip)
+
+    assert by_id[e_deleted]["has_clip"] is False
+    assert by_id[e_deleted]["clip_path"] is None
+
+    assert by_id[e_reset]["has_clip"] is False
+    assert by_id[e_reset]["clip_path"] is None
+
+
 def test_events_filtering_pagination_and_validation(db_manager):
     """GET /events supports event_type, session_id, since/until, low_light_only, offset, before_id."""
     e1 = db_manager.log_event("ENTER", tracker_id=1, session_id="sa", luminance=100.0)
