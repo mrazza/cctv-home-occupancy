@@ -1221,3 +1221,58 @@ def test_mjpeg_stream_and_viewer_cap(monkeypatch):
         assert r503.status_code == 503
 
     asyncio.run(_run())
+
+
+def test_signal_stream_shutdown_exits_sse_and_mjpeg_immediately():
+    """signal_stream_shutdown wakes open SSE and MJPEG generators and cleans up counts."""
+    import asyncio
+    import numpy as np
+    import src.api as api
+    from src.events_bus import event_broadcaster
+    from src.pipeline import FrameRegistry
+
+    event_broadcaster.clear()
+    api.reset_stream_shutdown()
+    FrameRegistry.set_frame(np.zeros((20, 30, 3), dtype=np.uint8))
+
+    class _FakeRequest:
+        async def is_disconnected(self):
+            return False
+
+    async def _run():
+        try:
+            sse_resp = await api.stream_events(_FakeRequest())
+            mjpeg_resp = await api.stream_mjpeg(
+                _FakeRequest(),
+                draw_tripwire=False,
+                draw_roi=False,
+                enhance_low_light=False,
+                enhancement_method=None,
+                width=None,
+                height=None,
+                fps=0.5,  # long sleep interval proves shutdown wakes immediately
+            )
+
+            # Consume first chunk from each so both generators are actively waiting
+            assert "event: status" in await sse_resp.body_iterator.__anext__()
+            assert b"--frame\r\n" in await mjpeg_resp.body_iterator.__anext__()
+            assert event_broadcaster.subscriber_count() == 1
+            assert api._mjpeg_viewers == 1
+
+            sse_next = asyncio.create_task(sse_resp.body_iterator.__anext__())
+            mjpeg_next = asyncio.create_task(mjpeg_resp.body_iterator.__anext__())
+            await asyncio.sleep(0.02)
+
+            api.signal_stream_shutdown()
+
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(sse_next, timeout=0.5)
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(mjpeg_next, timeout=0.5)
+
+            assert event_broadcaster.subscriber_count() == 0
+            assert api._mjpeg_viewers == 0
+        finally:
+            api.reset_stream_shutdown()
+
+    asyncio.run(_run())

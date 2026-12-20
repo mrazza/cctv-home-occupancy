@@ -4,11 +4,107 @@ import os
 import re
 import sqlite3
 from datetime import datetime
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from src.types import PresenceState, DatabaseEvent
 
 _CLIP_EXTENSIONS = {".mp4", ".avi"}
 _CLIP_TS_RE = re.compile(r"^(?P<head>.+)_(?P<date>\d{8})_(?P<time>\d{6})(?:_(?P<us>\d{6}))?$")
+
+
+class ClipDirIndex:
+    """Single-pass O(M) index of video clips in a directory for O(1) exact and prefix lookups."""
+
+    def __init__(self, clip_dir: str):
+        self.clip_dir = clip_dir
+        self.exact: Dict[str, str] = {}
+        self.by_sec: Dict[Tuple[str, str, str, str], str] = {}
+        self.by_date: Dict[Tuple[str, str, str], str] = {}
+        self._build()
+
+    def _build(self) -> None:
+        if not self.clip_dir or not os.path.isdir(self.clip_dir):
+            return
+        base_real = os.path.realpath(self.clip_dir)
+        valid_names: List[str] = []
+        try:
+            with os.scandir(self.clip_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    _, raw_ext = os.path.splitext(name)
+                    if raw_ext.lower() not in _CLIP_EXTENSIONS:
+                        continue
+                    try:
+                        entry_real = os.path.realpath(entry.path)
+                        if os.path.commonpath([base_real, entry_real]) != base_real:
+                            continue
+                        if not os.path.isfile(entry_real):
+                            continue
+                    except OSError:
+                        continue
+                    valid_names.append(name)
+        except OSError:
+            return
+
+        valid_names.sort()
+        for name in valid_names:
+            full_path = os.path.join(self.clip_dir, name)
+            self.exact[name] = full_path
+            base, raw_ext = os.path.splitext(name)
+            ext_lower = raw_ext.lower()
+            m = _CLIP_TS_RE.match(base)
+            if m:
+                head = m.group("head")
+                date_part = m.group("date")
+                time_part = m.group("time")
+                sec_key = (head, date_part, time_part, ext_lower)
+                if sec_key not in self.by_sec:
+                    self.by_sec[sec_key] = full_path
+                date_key = (head, date_part, ext_lower)
+                if date_key not in self.by_date:
+                    self.by_date[date_key] = full_path
+
+    def resolve(self, filename: str, allow_prefix_match: bool = True) -> Optional[str]:
+        """O(1) safe resolution of filename against the indexed directory."""
+        if not filename or filename != os.path.basename(filename) or filename.startswith(".") or ".." in filename or "/" in filename or "\\" in filename:
+            return None
+        base, raw_ext = os.path.splitext(filename)
+        ext_lower = raw_ext.lower()
+        if ext_lower not in _CLIP_EXTENSIONS:
+            return None
+        exact_hit = self.exact.get(filename)
+        if exact_hit is not None:
+            return exact_hit
+        if not allow_prefix_match:
+            return None
+        m = _CLIP_TS_RE.match(base)
+        if not m:
+            return None
+        head = m.group("head")
+        date_part = m.group("date")
+        time_part = m.group("time")
+        return self.by_sec.get((head, date_part, time_part, ext_lower)) or self.by_date.get((head, date_part, ext_lower))
+
+    def derive_from_snapshot(self, snapshot_path: Optional[str]) -> Optional[str]:
+        """O(1) derivation and resolution of .mp4/.avi clip path from a snapshot path."""
+        if not snapshot_path:
+            return None
+        snap_base = os.path.basename(snapshot_path)
+        stem, _ = os.path.splitext(snap_base)
+        if not stem or stem.startswith("."):
+            return None
+        return (
+            self.resolve(f"{stem}.mp4", allow_prefix_match=True)
+            or self.resolve(f"{stem}.avi", allow_prefix_match=True)
+        )
+
+
+def build_clip_index(clip_dir: str) -> Optional[ClipDirIndex]:
+    """Builds a ClipDirIndex for clip_dir, or returns None if the directory does not exist."""
+    if not clip_dir or not os.path.isdir(clip_dir):
+        return None
+    return ClipDirIndex(clip_dir)
 
 
 def resolve_clip_on_disk(
@@ -187,10 +283,11 @@ class DatabaseManager:
     def backfill_clip_paths(self, clip_dir: str) -> int:
         """
         Idempotently backfills events_log.clip_path for legacy rows where clip_path IS NULL
-        and snapshot_path IS NOT NULL, if a matching .mp4/.avi exists in clip_dir.
+        and snapshot_path IS NOT NULL, using a single-pass directory index for O(N+M) performance.
         Returns the number of rows updated.
         """
-        if not clip_dir or not os.path.isdir(clip_dir):
+        clip_index = build_clip_index(clip_dir)
+        if clip_index is None or not clip_index.exact:
             return 0
         conn = self.get_connection()
         try:
@@ -199,7 +296,7 @@ class DatabaseManager:
             ).fetchall()
             updates: List[Tuple[str, int]] = []
             for row in rows:
-                resolved = derive_clip_from_snapshot(clip_dir, row["snapshot_path"])
+                resolved = clip_index.derive_from_snapshot(row["snapshot_path"])
                 if resolved:
                     updates.append((resolved, int(row["id"])))
             if updates:

@@ -12,6 +12,18 @@ from src.logger import setup_logging
 
 logger = logging.getLogger(__name__)
 
+
+class _GracefulUvicornServer(uvicorn.Server):
+    """Uvicorn server subclass that wakes open SSE/MJPEG streams immediately on SIGTERM/SIGINT."""
+
+    def handle_exit(self, sig, frame):
+        try:
+            from src.api import signal_stream_shutdown
+            signal_stream_shutdown()
+        except Exception:
+            pass
+        super().handle_exit(sig, frame)
+
 def run_pipeline(orchestrator, rtsp_url):
     """
     Helper target function to run the continuous stream pipeline inside a background thread.
@@ -141,7 +153,15 @@ def main():
     if not args.no_api:
         logger.info(f"Starting Query API on http://{args.host}:{args.port}")
         try:
-            uvicorn.run("src.api:app", host=args.host, port=args.port, log_level="info")
+            config = uvicorn.Config(
+                "src.api:app",
+                host=args.host,
+                port=args.port,
+                log_level="info",
+                timeout_graceful_shutdown=3,
+            )
+            server = _GracefulUvicornServer(config)
+            server.run()
         except KeyboardInterrupt:
             logger.info("Stopping API server due to KeyboardInterrupt...")
         finally:
