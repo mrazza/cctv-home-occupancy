@@ -96,6 +96,7 @@ def _base_tracker_kwargs(config: CameraConfig, conf_override: Optional[float] = 
         "detection_roi": config.detection_roi,
         "tracking_roi": config.tracking_roi,
         "min_person_height_frac": config.min_person_height_frac,
+        "detection_containment_threshold": config.detection_containment_threshold,
         "min_track_frames": config.min_track_frames,
         "crossing_cooldown_frames": config.crossing_cooldown_frames,
         "crossing_mode": config.crossing_mode,

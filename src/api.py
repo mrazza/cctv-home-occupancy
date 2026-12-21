@@ -1021,6 +1021,7 @@ def get_config():
             "confidence": CONFIG.tracker_confidence,
             "low_light_luminance": CONFIG.low_light_threshold,
             "min_track_frames": CONFIG.min_track_frames,
+            "detection_containment_threshold": CONFIG.detection_containment_threshold,
         },
         "geometry": {
             "coordinate_space": coord_space,

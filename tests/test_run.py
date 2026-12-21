@@ -50,6 +50,7 @@ def test_object_tracker_from_config_forwards_all_fields(temp_dir):
         detection_roi=[0.3, 0.05, 1.0, 1.0],
         tracking_roi=[(0.32, 0.05), (0.99, 0.05), (0.99, 0.99)],
         min_person_height_frac=0.12,
+        detection_containment_threshold=0.8,
         min_track_frames=3,
         crossing_cooldown_frames=18,
         crossing_mode="doorway_corridor",
@@ -81,6 +82,7 @@ def test_object_tracker_from_config_forwards_all_fields(temp_dir):
     assert tr.detection_roi == [0.3, 0.05, 1.0, 1.0]
     assert tr.tracking_roi == cfg.tracking_roi
     assert tr.min_person_height_frac == 0.12
+    assert tr.detection_containment_threshold == 0.8
     assert tr.min_track_frames == 3
     assert tr.crossing_cooldown_frames == 18
     assert tr.crossing_mode == "doorway_corridor"

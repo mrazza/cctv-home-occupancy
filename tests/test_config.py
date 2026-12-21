@@ -18,6 +18,7 @@ def test_load_config_defaults(monkeypatch):
     assert config.host == "0.0.0.0"
     assert config.port == 8000
     assert config.tripwire_line == [(0.2, 0.5), (0.8, 0.5)]
+    assert config.detection_containment_threshold == 0.75
 
 def test_load_config_env_overrides(monkeypatch):
     monkeypatch.setenv("CCTV_CONFIG_PATH", "non_existent_file.json")
@@ -327,6 +328,7 @@ def test_load_config_upgrade_env_vars(monkeypatch):
     monkeypatch.setenv("CCTV_DETECTION_ROI", "[0.3, 0.05, 1.0, 1.0]")
     monkeypatch.setenv("CCTV_TRACKING_ROI", "[[0.3, 0.1], [1.0, 0.1], [1.0, 1.0]]")
     monkeypatch.setenv("CCTV_MIN_PERSON_HEIGHT_FRAC", "0.15")
+    monkeypatch.setenv("CCTV_DETECTION_CONTAINMENT_THRESHOLD", "0.85")
     monkeypatch.setenv("CCTV_MIN_TRACK_FRAMES", "3")
     monkeypatch.setenv("CCTV_CROSSING_COOLDOWN_FRAMES", "20")
     monkeypatch.setenv("CCTV_CROSSING_MODE", "doorway_corridor")
@@ -355,6 +357,7 @@ def test_load_config_upgrade_env_vars(monkeypatch):
     assert cfg.detection_roi == [0.3, 0.05, 1.0, 1.0]
     assert cfg.tracking_roi == [(0.3, 0.1), (1.0, 0.1), (1.0, 1.0)]
     assert cfg.min_person_height_frac == 0.15
+    assert cfg.detection_containment_threshold == 0.85
     assert cfg.min_track_frames == 3
     assert cfg.crossing_cooldown_frames == 20
     assert cfg.crossing_mode == "doorway_corridor"
@@ -388,3 +391,7 @@ def test_load_config_api_auth_env_vars(monkeypatch):
     cfg2 = load_config()
     assert cfg2.api_token is None
     assert cfg2.api_auth_all_routes is False
+
+    monkeypatch.setenv("CCTV_DETECTION_CONTAINMENT_THRESHOLD", "0.0")
+    cfg3 = load_config()
+    assert cfg3.detection_containment_threshold == 0.0
