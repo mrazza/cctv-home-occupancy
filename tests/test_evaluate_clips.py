@@ -64,6 +64,7 @@ def test_build_mode_spec_uses_config_geometry():
     assert spec_cfg["use_low_light"] is True
     assert spec_cfg["tracker_kwargs"]["tripwire_line"] == cfg.tripwire_line
     assert spec_cfg["tracker_kwargs"]["detection_roi"] == cfg.detection_roi
+    assert spec_cfg["tracker_kwargs"]["detection_containment_threshold"] == cfg.detection_containment_threshold
     assert spec_cfg["tracker_kwargs"]["conf"] == 0.22
 
     spec_base = build_mode_spec("baseline_dual", cfg)

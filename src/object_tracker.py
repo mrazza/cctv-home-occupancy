@@ -39,6 +39,87 @@ class _TranslatedBoxes:
         self.conf = _NumpyTensorProxy(conf)
 
 
+def suppress_contained_boxes(
+    xyxy: Any,
+    confidences: Any,
+    containment_threshold: float = 0.75,
+    conf_margin: float = 0.15,
+) -> List[int]:
+    """
+    Greedy Intersection-over-Min-Area (IoM) containment suppression on [x1, y1, x2, y2] boxes.
+
+    For any pair with iom = intersection_area / min(area_a, area_b) >= containment_threshold:
+    - Prefer the higher-confidence box;
+    - If confidences are within `conf_margin` (default 0.15), prefer the larger-area box so a
+      narrow partial-body slice never replaces the enclosing full torso.
+
+    Returns surviving original indices in ascending order.
+    Thresholds <= 0.0 or >= 1.0 disable suppression.
+    """
+    boxes = np.asarray(xyxy, dtype=np.float64)
+    confs = np.asarray(confidences, dtype=np.float64)
+    if boxes.size == 0 or boxes.ndim != 2 or len(boxes) == 0:
+        return []
+    n = len(boxes)
+    if len(confs) != n:
+        raise ValueError("xyxy and confidences must have the same length")
+    if n <= 1 or containment_threshold <= 0.0 or containment_threshold >= 1.0:
+        return list(range(n))
+
+    widths = np.maximum(0.0, boxes[:, 2] - boxes[:, 0])
+    heights = np.maximum(0.0, boxes[:, 3] - boxes[:, 1])
+    areas = widths * heights
+    order = sorted(range(n), key=lambda idx: (-float(confs[idx]), -float(areas[idx]), idx))
+
+    def _box_iom(i: int, j: int) -> float:
+        min_area = min(float(areas[i]), float(areas[j]))
+        if not (math.isfinite(min_area) and min_area > 0.0):
+            return 0.0
+        ix1 = max(float(boxes[i, 0]), float(boxes[j, 0]))
+        iy1 = max(float(boxes[i, 1]), float(boxes[j, 1]))
+        ix2 = min(float(boxes[i, 2]), float(boxes[j, 2]))
+        iy2 = min(float(boxes[i, 3]), float(boxes[j, 3]))
+        inter_w = ix2 - ix1
+        inter_h = iy2 - iy1
+        if inter_w <= 0.0 or inter_h <= 0.0:
+            return 0.0
+        inter_area = inter_w * inter_h
+        if not math.isfinite(inter_area):
+            return 0.0
+        return inter_area / min_area
+
+    suppressed = [False] * n
+    margin_tol = conf_margin + 1e-6
+
+    for pos_a in range(n):
+        i = order[pos_a]
+        if suppressed[i]:
+            continue
+
+        # Check if any later unsuppressed box within conf_margin has strictly larger area and high IoM
+        for pos_b in range(pos_a + 1, n):
+            j = order[pos_b]
+            if suppressed[j]:
+                continue
+            if (float(confs[i]) - float(confs[j])) > margin_tol:
+                break
+            if float(areas[j]) > float(areas[i]) and _box_iom(i, j) >= containment_threshold:
+                suppressed[i] = True
+                break
+        if suppressed[i]:
+            continue
+
+        # Box i survives; suppress all later unsuppressed boxes with IoM >= containment_threshold
+        for pos_b in range(pos_a + 1, n):
+            j = order[pos_b]
+            if suppressed[j]:
+                continue
+            if _box_iom(i, j) >= containment_threshold:
+                suppressed[j] = True
+
+    return [idx for idx in range(n) if not suppressed[idx]]
+
+
 class ObjectTracker:
     # Class-level attribute to support mocking/autospecing
     session_id: Optional[str] = None
@@ -72,6 +153,7 @@ class ObjectTracker:
         detection_roi: Optional[List[float]] = None,
         tracking_roi: Optional[List[Tuple[float, float]]] = None,
         min_person_height_frac: float = 0.0,
+        detection_containment_threshold: float = 0.75,
         min_track_frames: int = 1,
         crossing_cooldown_frames: int = 0,
         crossing_mode: str = "dual_zone",
@@ -114,6 +196,7 @@ class ObjectTracker:
 
         # Load YOLO model
         self.model = YOLO(model_name)
+        self._register_containment_callback()
 
         # Unique session ID for this instantiation
         self.session_id = str(uuid.uuid4())
@@ -138,6 +221,7 @@ class ObjectTracker:
         self.detection_roi = detection_roi
         self.tracking_roi = tracking_roi
         self.min_person_height_frac = min_person_height_frac
+        self.detection_containment_threshold = float(detection_containment_threshold)
         self.min_track_frames = max(1, int(min_track_frames))
         self.crossing_cooldown_frames = max(0, int(crossing_cooldown_frames))
         self.crossing_mode = crossing_mode.lower().strip()
@@ -163,7 +247,8 @@ class ObjectTracker:
             f"ObjectTracker initialized: mode={self.crossing_mode}, conf={self.conf}, "
             f"track_buffer={track_buffer}, dead_zone_width={dead_zone_width}, "
             f"anchor={self.tracker_point}, stitching={self.track_stitching}, "
-            f"detection_roi={self.detection_roi}, porch_visit={self.porch_visit_enabled}"
+            f"detection_roi={self.detection_roi}, containment_thresh={self.detection_containment_threshold}, "
+            f"porch_visit={self.porch_visit_enabled}"
         )
 
         # Track history: mapping of tracker_id -> list of anchor points (x, y)
@@ -219,6 +304,7 @@ class ObjectTracker:
             "detection_roi": config.detection_roi,
             "tracking_roi": config.tracking_roi,
             "min_person_height_frac": config.min_person_height_frac,
+            "detection_containment_threshold": config.detection_containment_threshold,
             "min_track_frames": config.min_track_frames,
             "crossing_cooldown_frames": config.crossing_cooldown_frames,
             "crossing_mode": config.crossing_mode,
@@ -231,6 +317,83 @@ class ObjectTracker:
         }
         params.update(overrides)
         return cls(**params)
+
+    def _register_containment_callback(self) -> None:
+        """
+        Registers the pre-tracker IoM containment filter callback on the YOLO model
+        before Ultralytics' BoT-SORT tracker callback so duplicate nested person boxes
+        are suppressed before tracker assignment.
+        """
+        callbacks = getattr(self.model, "callbacks", None)
+        if isinstance(callbacks, dict) and "on_predict_postprocess_end" in callbacks:
+            cb_list = callbacks["on_predict_postprocess_end"]
+            if self._suppress_contained_detections_callback in cb_list:
+                return
+            tracker_cb_idx = next(
+                (
+                    idx
+                    for idx, cb in enumerate(cb_list)
+                    if getattr(getattr(cb, "func", cb), "__module__", "").startswith("ultralytics.trackers")
+                ),
+                None,
+            )
+            if tracker_cb_idx is not None:
+                cb_list.insert(tracker_cb_idx, self._suppress_contained_detections_callback)
+            else:
+                cb_list.append(self._suppress_contained_detections_callback)
+        elif hasattr(self.model, "add_callback") and callable(self.model.add_callback):
+            self.model.add_callback("on_predict_postprocess_end", self._suppress_contained_detections_callback)
+
+    def _suppress_contained_detections_callback(self, predictor: Any) -> None:
+        """Ultralytics on_predict_postprocess_end hook that suppresses nested person boxes before tracking."""
+        threshold = self.detection_containment_threshold
+        if threshold <= 0.0 or threshold >= 1.0:
+            return
+        results = getattr(predictor, "results", None)
+        if not results:
+            return
+
+        for i, result in enumerate(results):
+            boxes = getattr(result, "boxes", None)
+            if boxes is None or len(boxes) <= 1:
+                continue
+            xyxy = boxes.xyxy.cpu().numpy()
+            confs = boxes.conf.cpu().numpy()
+            n = len(xyxy)
+            if n <= 1:
+                continue
+
+            cls_attr = getattr(boxes, "cls", None)
+            if cls_attr is not None:
+                classes = cls_attr.cpu().numpy().astype(int)
+                person_indices = [idx for idx in range(n) if classes[idx] == 0]
+                if len(person_indices) <= 1:
+                    continue
+                kept_rel = suppress_contained_boxes(
+                    xyxy[person_indices],
+                    confs[person_indices],
+                    containment_threshold=threshold,
+                )
+                if len(kept_rel) == len(person_indices):
+                    continue
+                kept_person_set = {person_indices[rel] for rel in kept_rel}
+                keep_indices = [idx for idx in range(n) if classes[idx] != 0 or idx in kept_person_set]
+                suppressed_count = len(person_indices) - len(kept_rel)
+            else:
+                keep_indices = suppress_contained_boxes(
+                    xyxy,
+                    confs,
+                    containment_threshold=threshold,
+                )
+                if len(keep_indices) == n:
+                    continue
+                suppressed_count = n - len(keep_indices)
+
+            logger.debug(
+                f"IoM containment filter suppressed {suppressed_count} nested person box(es) "
+                f"(threshold={threshold:.2f})"
+            )
+            results[i] = result[keep_indices]
 
     @staticmethod
     def _create_tracker_config(

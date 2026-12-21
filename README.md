@@ -175,6 +175,7 @@ The system is highly configurable. You can specify settings via a JSON configura
 | `detection_roi` | `CCTV_DETECTION_ROI` | `null` | Optional normalized crop rectangle `[x1, y1, x2, y2]` applied before YOLO inference to exclude irrelevant background areas. |
 | `tracking_roi` | `CCTV_TRACKING_ROI` | `null` | Optional normalized polygon `[[x, y], ...]` filtering which tracks enter the crossing state machine. |
 | `min_person_height_frac` | `CCTV_MIN_PERSON_HEIGHT_FRAC` | `0.0` | Minimum bounding box height fraction of frame height to accept a detection. |
+| `detection_containment_threshold` | `CCTV_DETECTION_CONTAINMENT_THRESHOLD` | `0.75` | Intersection-over-Min-Area (IoM) threshold for suppressing nested duplicate person boxes before tracking (`<= 0.0` or `>= 1.0` disables suppression). |
 | `min_track_frames` | `CCTV_MIN_TRACK_FRAMES` | `1` | Minimum frames a track must be observed before triggering a crossing event. |
 | `crossing_cooldown_frames` | `CCTV_CROSSING_COOLDOWN_FRAMES` | `15` | Minimum frames before the same track ID can emit another crossing event. |
 | `crossing_mode` | `CCTV_CROSSING_MODE` | `"dual_zone"` | Crossing engine: `"dual_zone"` (tripwire + dead zone) or `"doorway_corridor"` (zone & trajectory state machine with `PORCH_VISIT`). |

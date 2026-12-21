@@ -136,6 +136,11 @@ class CameraConfig(BaseModel):
         default=0.0,
         description="Minimum bounding box height as a fraction of frame height (0.0 to 1.0) to accept a person detection."
     )
+    detection_containment_threshold: float = Field(
+        default=0.75,
+        description="Intersection-over-Min-Area (IoM) threshold for suppressing nested duplicate person boxes before tracking. "
+                    "Values <= 0.0 or >= 1.0 disable containment suppression."
+    )
     min_track_frames: int = Field(
         default=1,
         description="Minimum number of frames a track must be observed before triggering a crossing event."
@@ -314,6 +319,7 @@ def load_config() -> CameraConfig:
         "CCTV_TRACK_MATCH_THRESH": ("track_match_thresh", float),
         "CCTV_TRACKER_POINT": ("tracker_point", str),
         "CCTV_MIN_PERSON_HEIGHT_FRAC": ("min_person_height_frac", float),
+        "CCTV_DETECTION_CONTAINMENT_THRESHOLD": ("detection_containment_threshold", float),
         "CCTV_MIN_TRACK_FRAMES": ("min_track_frames", int),
         "CCTV_CROSSING_COOLDOWN_FRAMES": ("crossing_cooldown_frames", int),
         "CCTV_CROSSING_MODE": ("crossing_mode", str),

@@ -1046,6 +1046,7 @@ def test_config_endpoint_geometry_and_redaction(tmp_path, monkeypatch):
     assert px_data["geometry"]["coordinate_space"] == "pixel"
     assert px_data["camera_resolution"] == {"width": 1280, "height": 720}
     assert px_data["geometry"]["detection_roi"][0] == [128, 144]
+    assert px_data["thresholds"]["detection_containment_threshold"] == CONFIG.detection_containment_threshold
     assert px_data["health"]["rtsp_reconnect_count"] == 2
     assert px_data["health"]["dropped_frames"] == 5
 

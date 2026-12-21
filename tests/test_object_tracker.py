@@ -1276,3 +1276,176 @@ def test_has_moving_active_tracks_filters_track_that_becomes_immobile(temp_dir):
             assert tracker.has_moving_active_tracks() is True
         tracker.process_frame(frame)
         assert tracker.has_moving_active_tracks() is False
+
+
+def test_suppress_contained_boxes_nested_partial_suppressed():
+    """Narrow partial-body box nested inside full-torso box (IoM >= 0.75) is suppressed."""
+    from src.object_tracker import suppress_contained_boxes
+
+    # Matches real-world exit duplicate: primary full torso (conf 0.51) + narrow left-half slice (conf 0.45)
+    boxes = [
+        [100.0, 100.0, 220.0, 380.0],  # full torso, area = 120 * 280 = 33600
+        [102.0, 110.0, 148.0, 370.0],  # narrow nested slice, 100% inside -> IoM = 1.0
+    ]
+    confs = [0.51, 0.45]
+    assert suppress_contained_boxes(boxes, confs, containment_threshold=0.75) == [0]
+
+    # Reversed input order produces the same surviving full-torso box index
+    assert suppress_contained_boxes(boxes[::-1], confs[::-1], containment_threshold=0.75) == [1]
+
+
+def test_suppress_contained_boxes_prefers_full_body_when_conf_close():
+    """When nested box has slightly higher conf (within 0.15, including exact boundary), keep full-body box."""
+    from src.object_tracker import suppress_contained_boxes
+
+    boxes = [
+        [100.0, 100.0, 220.0, 380.0],  # full torso
+        [105.0, 110.0, 150.0, 370.0],  # narrow nested slice (IoM = 1.0)
+    ]
+    # Narrow slice higher by 0.12 (<= 0.15) -> keep full torso
+    assert suppress_contained_boxes(boxes, [0.50, 0.62], containment_threshold=0.75) == [0]
+    # Exact boundary 0.65 - 0.50 == 0.15000000000000002 in IEEE-754 -> still keep full torso
+    assert suppress_contained_boxes(boxes, [0.50, 0.65], containment_threshold=0.75) == [0]
+
+
+def test_suppress_contained_boxes_prefers_much_higher_conf():
+    """When nested box confidence exceeds enclosing box by > 0.15, keep higher-confidence box."""
+    from src.object_tracker import suppress_contained_boxes
+
+    boxes = [
+        [100.0, 100.0, 220.0, 380.0],  # full torso, conf 0.50
+        [105.0, 110.0, 150.0, 370.0],  # narrow slice, conf 0.85 (diff 0.35 > 0.15)
+    ]
+    assert suppress_contained_boxes(boxes, [0.50, 0.85], containment_threshold=0.75) == [1]
+
+
+def test_suppress_contained_boxes_keeps_side_by_side_people():
+    """Two side-by-side / partially overlapping people (IoM < 0.75) both survive."""
+    from src.object_tracker import suppress_contained_boxes
+
+    # Moderate overlap: each box 100x200, overlap width 30 -> IoM = 0.30
+    boxes_mod = [
+        [100.0, 100.0, 200.0, 300.0],
+        [170.0, 100.0, 270.0, 300.0],
+    ]
+    assert suppress_contained_boxes(boxes_mod, [0.80, 0.75], containment_threshold=0.75) == [0, 1]
+
+    # Closer overlap: overlap width 60 -> IoM = 0.60 < 0.75
+    boxes_close = [
+        [100.0, 100.0, 200.0, 300.0],
+        [140.0, 100.0, 240.0, 300.0],
+    ]
+    assert suppress_contained_boxes(boxes_close, [0.80, 0.75], containment_threshold=0.75) == [0, 1]
+
+
+def test_suppress_contained_boxes_edge_cases():
+    """Handles empty lists, single box, non-overlapping, zero-area, and inverted degenerate boxes safely."""
+    from src.object_tracker import suppress_contained_boxes
+
+    assert suppress_contained_boxes([], [], containment_threshold=0.75) == []
+    assert suppress_contained_boxes(np.empty((0, 4)), np.empty((0,)), containment_threshold=0.75) == []
+    assert suppress_contained_boxes([[10, 10, 50, 90]], [0.8], containment_threshold=0.75) == [0]
+
+    # Non-overlapping boxes
+    disjoint = [
+        [10, 10, 50, 90],
+        [100, 10, 140, 90],
+        [200, 10, 240, 90],
+    ]
+    assert suppress_contained_boxes(disjoint, [0.9, 0.7, 0.5], containment_threshold=0.75) == [0, 1, 2]
+
+    # Zero-area (x1==x2, y1==y2) and inverted (x2<x1) boxes do not divide by zero or suppress valid boxes
+    degenerate = [
+        [50, 50, 50, 50],
+        [10, 10, 10, 90],
+        [80, 10, 20, 90],
+        [0, 0, 100, 100],
+    ]
+    assert suppress_contained_boxes(degenerate, [0.9, 0.85, 0.8, 0.7], containment_threshold=0.75) == [0, 1, 2, 3]
+
+
+def test_suppress_contained_boxes_disabled_thresholds():
+    """Thresholds <= 0.0 or >= 1.0 disable suppression even for identical/100%-contained boxes."""
+    from src.object_tracker import suppress_contained_boxes
+
+    boxes = [
+        [100.0, 100.0, 200.0, 300.0],
+        [100.0, 100.0, 200.0, 300.0],
+        [120.0, 120.0, 180.0, 280.0],
+    ]
+    confs = [0.90, 0.50, 0.40]
+    for disabled_thresh in (0.0, -0.5, 1.0, 1.5):
+        assert suppress_contained_boxes(boxes, confs, containment_threshold=disabled_thresh) == [0, 1, 2]
+
+
+def test_suppress_contained_boxes_doomed_box_does_not_suppress_third_box():
+    """A narrow box defeated by a larger close-conf box must not suppress a separate third box first."""
+    from src.object_tracker import suppress_contained_boxes
+
+    #   Box 1 (full torso, conf 0.50): [0, 0, 200, 200] (area=40000)
+    #   Box 0 (doomed narrow/offset, conf 0.60): [10, 0, 210, 100] (area=20000)
+    #     inter(0, 1) = [10, 0, 200, 100] -> 190*100=19000 -> IoM = 19000/20000 = 0.95 >= 0.75
+    #     area(1)=40000 > area(0)=20000 and conf diff = 0.10 <= 0.15 -> Box 1 beats Box 0!
+    #   Box 2 (small box, conf 0.55): [202, 10, 210, 90] (area=640)
+    #     completely inside Box 0 (IoM=1.0), completely disjoint from Box 1 (IoM=0.0).
+    boxes = [
+        [10.0, 0.0, 210.0, 100.0],
+        [0.0, 0.0, 200.0, 200.0],
+        [202.0, 10.0, 210.0, 90.0],
+    ]
+    confs = [0.60, 0.50, 0.55]
+    assert suppress_contained_boxes(boxes, confs, containment_threshold=0.75) == [1, 2]
+
+
+def test_containment_callback_filters_only_person_class_before_tracker(temp_dir):
+    """Pre-tracker callback removes nested person boxes while leaving non-person boxes untouched."""
+    from types import SimpleNamespace
+    import torch
+    from ultralytics.engine.results import Results
+
+    with patch("src.object_tracker.YOLO"):
+        tracker = ObjectTracker(snapshot_dir=temp_dir, detection_containment_threshold=0.75)
+
+    frame = np.zeros((400, 400, 3), dtype=np.uint8)
+    boxes_tensor = torch.tensor([
+        [100.0, 100.0, 220.0, 360.0, 0.51, 0.0],   # full-torso person (cls 0)
+        [105.0, 110.0, 145.0, 350.0, 0.45, 0.0],   # nested partial person slice (cls 0) -> suppress
+        [110.0, 150.0, 170.0, 240.0, 0.60, 24.0],  # nested backpack (cls 24) -> keep
+    ])
+    res = Results(orig_img=frame, path="test.jpg", names={0: "person", 24: "backpack"}, boxes=boxes_tensor)
+    predictor = SimpleNamespace(results=[res])
+    tracker._suppress_contained_detections_callback(predictor)
+
+    filtered = predictor.results[0].boxes
+    assert len(filtered) == 2
+    classes = filtered.cls.cpu().numpy().astype(int).tolist()
+    assert classes == [0, 24]
+    assert filtered.xyxy[0].tolist() == pytest.approx([100.0, 100.0, 220.0, 360.0])
+
+    # Disabled thresholds (0.0 and 1.0) leave all boxes untouched
+    for disabled_thresh in (0.0, 1.0):
+        tracker.detection_containment_threshold = disabled_thresh
+        res_unfiltered = Results(
+            orig_img=frame, path="test.jpg", names={0: "person", 24: "backpack"}, boxes=boxes_tensor
+        )
+        pred_unfiltered = SimpleNamespace(results=[res_unfiltered])
+        tracker._suppress_contained_detections_callback(pred_unfiltered)
+        assert len(pred_unfiltered.results[0].boxes) == 3
+
+
+def test_containment_callback_registered_before_ultralytics_tracker(temp_dir):
+    """Containment callback runs before Ultralytics' BoT-SORT callback even after register_tracker()."""
+    from ultralytics.trackers import register_tracker
+
+    tracker = ObjectTracker(model_name="yolov8n.pt", snapshot_dir=temp_dir)
+    register_tracker(tracker.model, persist=True)
+    register_tracker(tracker.model, persist=True)
+
+    cbs = tracker.model.callbacks["on_predict_postprocess_end"]
+    contain_idx = cbs.index(tracker._suppress_contained_detections_callback)
+    tracker_idx = next(
+        idx
+        for idx, cb in enumerate(cbs)
+        if getattr(getattr(cb, "func", cb), "__module__", "").startswith("ultralytics.trackers")
+    )
+    assert contain_idx < tracker_idx

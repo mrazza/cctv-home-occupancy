@@ -49,6 +49,7 @@
     "detection_roi": null,
     "tracking_roi": null,
     "min_person_height_frac": 0.12,
+    "detection_containment_threshold": 0.75,
     "min_track_frames": 2,
     "crossing_cooldown_frames": 15,
     "crossing_mode": "doorway_corridor",

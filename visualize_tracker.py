@@ -365,6 +365,7 @@ def reload_config_settings(config_path: str, tracker: ObjectTracker) -> bool:
         tracker.detection_roi = CONFIG.detection_roi
         tracker.tracking_roi = CONFIG.tracking_roi
         tracker.min_person_height_frac = CONFIG.min_person_height_frac
+        tracker.detection_containment_threshold = float(CONFIG.detection_containment_threshold)
         tracker.min_track_frames = max(1, int(CONFIG.min_track_frames))
         tracker.crossing_cooldown_frames = max(0, int(CONFIG.crossing_cooldown_frames))
         tracker.crossing_mode = CONFIG.crossing_mode.lower().strip()
